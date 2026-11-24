@@ -786,6 +786,25 @@ mod tests {
     }
 
     #[test]
+    fn the_picker_moves_within_the_list_and_hands_back_a_choice() {
+        let mut store = store_with(vec![]);
+        store.mode = Mode::Picker;
+        store.sessions = vec![
+            ("ses_a".into(), "first".into()),
+            ("ses_b".into(), "second".into()),
+        ];
+        assert_eq!(on_key(&mut store, Key::Char('j')), Action::Redraw);
+        assert_eq!(store.picker_selected, 1);
+        on_key(&mut store, Key::Char('j'));
+        assert_eq!(store.picker_selected, 1, "stops at the last session");
+        on_key(&mut store, Key::Char('k'));
+        assert_eq!(store.picker_selected, 0);
+        assert_eq!(on_key(&mut store, Key::Enter), Action::ApplyPicker);
+        on_key(&mut store, Key::Esc);
+        assert!(matches!(store.mode, Mode::Browse));
+    }
+
+    #[test]
     fn the_filter_mode_takes_chars_and_restores_on_escape() {
         let mut store = store_with(vec![at("sch_a", JobState::Pending, 1)]);
         on_key(&mut store, Key::Char('/'));

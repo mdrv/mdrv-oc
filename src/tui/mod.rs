@@ -6,10 +6,10 @@
 // ---------------------------------------------------------------------------
 
 mod input;
-#[cfg(test)]
-mod probe;
 mod state;
 mod ui;
+#[cfg(test)]
+mod ui_tests;
 
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
