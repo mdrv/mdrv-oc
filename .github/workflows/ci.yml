@@ -3,7 +3,7 @@
 # x86_64+aarch64, MSVC x86_64+aarch64). Windows and macOS additionally run
 # the test suite on every push — the release job only proves it compiles
 # there, and platform-dependent behaviour (path handling, interactive
-# prompts) is worth catching early.
+# prompts, the TUI cell snapshot) is worth catching early.
 name: ci
 
 on:
@@ -20,6 +20,7 @@ jobs:
         with:
           components: clippy
       - run: cargo test --workspace
+      - run: cargo test --workspace --no-default-features
       - run: cargo clippy --all-targets -- -D warnings
 
   test-windows:
