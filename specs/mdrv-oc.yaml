@@ -105,8 +105,14 @@ commands:
             description: List scheduled and recent prompts
           - name: cancel
             description: Cancel a pending scheduled prompt (id or unique prefix)
+            completion:
+              positional:
+                - ["$(mdrv-oc __complete prompts)"]
           - name: edit
             description: Rewrite, retarget or retime a scheduled prompt (id or unique prefix)
+            completion:
+              positional:
+                - ["$(mdrv-oc __complete prompts)"]
             flags:
               --text=: New prompt text
               --file=: New prompt text from this file ("-" = stdin)

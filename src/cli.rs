@@ -21,7 +21,7 @@ use crate::commands::{
     EditArgs, Output, PromptArgs, cmd_daemon, cmd_project_list, cmd_project_show,
     cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list, cmd_session_export, cmd_session_import,
     cmd_session_inspect, cmd_session_list, cmd_session_list_server, cmd_session_move,
-    cmd_session_prompt, cmd_session_show, cmd_session_sync, open_db,
+    cmd_session_prompt, cmd_session_show, cmd_session_sync, first_line, open_db,
 };
 
 // ---------------------------------------------------------------------------
@@ -83,7 +83,7 @@ pub enum Command {
     /// Internal: emit dynamic completion candidates for the carapace spec.
     #[command(hide = true, name = "__complete")]
     Complete {
-        /// What to complete: "sessions" or "projects".
+        /// What to complete: "sessions", "projects" or "prompts".
         what: String,
     },
 
@@ -641,7 +641,22 @@ fn cmd_tui(url: Option<String>) -> Result<()> {
 /// it stays fast (single SQLite query) and fails *silently* (a missing DB
 /// completes to nothing rather than surfacing a red error candidate).
 fn cmd_complete(override_path: Option<&std::path::Path>, what: &str) -> Result<()> {
-    if !matches!(what, "sessions" | "projects") {
+    if !matches!(what, "sessions" | "projects" | "prompts") {
+        return Ok(());
+    }
+    if what == "prompts" {
+        // Queued prompts come from the schedule file, not the database.
+        let Ok(queue) = oc::schedule::Queue::load() else {
+            return Ok(());
+        };
+        for job in queue.jobs.iter().filter(|job| {
+            matches!(
+                job.state,
+                oc::schedule::JobState::Pending | oc::schedule::JobState::Delivering
+            )
+        }) {
+            println!("{}\t{}", job.id, sanitize_desc(&first_line(&job.text, 60)));
+        }
         return Ok(());
     }
     let db = match open_db(override_path) {

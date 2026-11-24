@@ -28,7 +28,7 @@ snippets and `mdrv-oc | less` keep working. `mdrv-oc help` is unchanged.
 | `g` / `G`, `home` / `end` | first / last |
 | `e`, `enter` | edit the selected prompt |
 | `d`, `del` | cancel (asks `y`) |
-| `f` | fire now (pending and in-flight rows) |
+| `f` | fire now (pending rows) |
 | `r` | requeue as a new prompt, whatever its state |
 | `y` | copy the job id (OSC 52) |
 | `/` | filter on text, id and session |
@@ -46,9 +46,10 @@ In the editor: `tab` / `shift+tab` move between prompt, session and due,
   job meanwhile, the save is refused and the list reloads — no silent
   last-write-wins.
 - **In-flight jobs are locked.** While the daemon is delivering a prompt
-  (`delivering`, younger than 5 minutes) the row shows `⏳` and refuses edits;
-  a `delivering` value left behind by a dead daemon ages out and becomes
-  editable again.
+  (`delivering`, younger than 5 minutes) the row shows `⏳` and refuses edits
+  and fire-now, because a second copy may already be on its way; cancel still
+  works. A `delivering` value left behind by a dead daemon ages out after five
+  minutes and becomes editable again.
 - **Times use the CLI grammar** — `--at`-style input (`HH:MM`,
   `YYYY-MM-DD HH:MM`, `tomorrow HH:MM`, RFC3339) and `2h30m` durations. The
   field is prefilled in `YYYY-MM-DD HH:MM` form. A past time is allowed and

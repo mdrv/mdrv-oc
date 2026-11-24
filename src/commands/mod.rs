@@ -14,7 +14,7 @@ pub(crate) mod util;
 pub(crate) use project::{cmd_project_list, cmd_project_show};
 pub(crate) use prompt::{
     EditArgs, PromptArgs, cmd_daemon, cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list,
-    cmd_session_list_server, cmd_session_prompt,
+    cmd_session_list_server, cmd_session_prompt, first_line,
 };
 pub(crate) use session::{
     cmd_session_export, cmd_session_import, cmd_session_inspect, cmd_session_list,

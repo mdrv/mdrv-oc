@@ -695,6 +695,30 @@ mod tests {
     }
 
     #[test]
+    fn a_reloaded_row_can_be_picked_out_again_by_id() {
+        let mut store = store_with(vec![
+            at("sch_a", JobState::Pending, 1),
+            at("sch_b", JobState::Pending, 2),
+            at("sch_c", JobState::Pending, 3),
+        ]);
+        store.go(true);
+        // A re-sort puts sch_c first; the caller keeps the id and re-selects.
+        store.queue.jobs.rotate_right(1);
+        store.refresh();
+        assert_eq!(
+            store.selected_job().map(|job| job.id.as_str()),
+            Some("sch_c")
+        );
+        store.select_id("sch_a");
+        assert_eq!(
+            store.selected_job().map(|job| job.id.as_str()),
+            Some("sch_a")
+        );
+        store.select_id("sch_nope");
+        assert_eq!(store.selected, 0);
+    }
+
+    #[test]
     fn a_selection_survives_a_shrinking_list() {
         let jobs = vec![
             at("sch_a", JobState::Pending, 1),

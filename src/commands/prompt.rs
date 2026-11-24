@@ -523,7 +523,7 @@ fn resolve_session_swap(url: Option<&str>, sel: &str) -> Result<oc::schedule::Se
     }
 }
 
-fn first_line(s: &str, max: usize) -> String {
+pub(crate) fn first_line(s: &str, max: usize) -> String {
     let line = s.lines().next().unwrap_or("");
     match s.lines().count() {
         1 => truncate_str(line, max),
