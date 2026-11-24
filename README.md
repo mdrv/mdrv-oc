@@ -179,8 +179,8 @@ mdrv-oc session list --server         # sessions from the server, not the DB
 
 `mdrv-oc tui` (or bare `mdrv-oc` on a terminal) opens the queue in an
 interactive console: `e` edits the prompt, session and due time in place, `d`
-cancels after a `y` confirm, `f` fires now, `r` requeues a finished prompt as a
-new one, `y` copies the job id (OSC 52), `/` filters and `?` lists every key.
+cancels after a `y` confirm, `f` fires now, `r` requeues any prompt as a new
+one, `y` copies the job id (OSC 52), `/` filters and `?` lists every key.
 Edits parse the same `--at`/`--in` grammar as the CLI, and every write is
 guarded against a concurrent edit (`queue changed since it was loaded` instead
 of last-write-wins); a job the daemon is delivering right now is refused until
