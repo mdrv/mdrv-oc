@@ -750,6 +750,19 @@ fn sessions_list(shared: Shared) -> impl IntoElement {
     )
 }
 
+/// Cut a status line to `max` columns so a narrow terminal never wraps it.
+fn clip(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        return line.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out: String = line.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
 fn status(shared: Shared) -> impl IntoElement {
     let hint = {
         let store = shared.clone();
@@ -764,7 +777,7 @@ fn status(shared: Shared) -> impl IntoElement {
                 Mode::Filter => "type to filter · enter keeps · esc clears",
                 Mode::Picker => "j k move · enter pick · esc back",
                 Mode::Browse => {
-                    "e edit · d cancel · f fire now · r requeue · y copy id · / filter · ? keys · q quit"
+                    "e edit · d cancel · f fire · r requeue · y copy · / filter · ? keys · q quit"
                 }
             }
         }
@@ -780,11 +793,13 @@ fn status(shared: Shared) -> impl IntoElement {
                 _ => None,
             };
             let notice = store.notice.clone().map(|n| (n.text, n.bad));
-            match (confirm, notice) {
+            let room = store.width.saturating_sub(2);
+            let (line, bad) = match (confirm, notice) {
                 (Some(label), _) => (label, true),
                 (None, Some((text, bad))) => (text, bad),
                 (None, None) => (hint.to_owned(), false),
-            }
+            };
+            (clip(&line, room), bad)
         }
     };
     let hint = line.clone();
@@ -893,4 +908,16 @@ fn try_focus(root: ElementRef, store: Shared, tries: u8) {
     set_timeout(Duration::from_millis(50), move || {
         try_focus(root, store, tries - 1)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clip;
+
+    #[test]
+    fn a_status_line_is_cut_to_the_terminal() {
+        assert_eq!(clip("e edit · q quit", 40), "e edit · q quit");
+        assert_eq!(clip("e edit · q quit", 6), "e edi…");
+        assert_eq!(clip("e edit", 0), "");
+    }
 }
