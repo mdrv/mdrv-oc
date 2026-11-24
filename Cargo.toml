@@ -115,3 +115,7 @@ tui = [
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"   # coloured diff output in failing tests
+
+# The TUI links nsh (syntect, emoji tables); trim the shipped binaries.
+[profile.release]
+strip = true
