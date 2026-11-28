@@ -175,19 +175,6 @@ mdrv-oc session prompt cancel sch_21d # id or unique prefix
 mdrv-oc session list --server         # sessions from the server, not the DB
 ```
 
-### Queue console (`mdrv-oc tui`)
-
-`mdrv-oc tui` (or bare `mdrv-oc` on a terminal) opens the queue in an
-interactive console: `e` edits the prompt, session and due time in place, `d`
-cancels after a `y` confirm, `f` fires now, `r` requeues any prompt as a new
-one, `y` copies the job id (OSC 52), `/` filters and `?` lists every key.
-Edits parse the same `--at`/`--in` grammar as the CLI, and every write is
-guarded against a concurrent edit (`queue changed since it was loaded` instead
-of last-write-wins); a job the daemon is delivering right now is refused until
-it lands. The list needs an interactive stdin and stdout — scripts and pipes
-still want `session prompt list`. Cross-platform details and the terminal
-compatibility notes live in [docs/tui.md](docs/tui.md).
-
 - **Server discovery needs no config:** mdrv-oc reads the running service's
   registration file (`$XDG_STATE_HOME/opencode/service.json` — url + password,
   the same contract upstream clients use). Override with `--url` or

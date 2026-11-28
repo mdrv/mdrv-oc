@@ -124,10 +124,6 @@ commands:
     description: Run the prompt-scheduler daemon in the foreground
     flags:
       --once: Fire due prompts once and exit
-  - name: tui
-    description: Open the prompt queue on a terminal UI (also: bare mdrv-oc on a TTY)
-    flags:
-      --url=: OpenCode server URL override (else $MDRV_OC_SERVER_URL, else the running service)
   - name: project
     description: Inspect projects
     commands:

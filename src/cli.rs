@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use mdrv_oc as oc;
@@ -98,20 +98,6 @@ pub enum Command {
         /// Fire due prompts once and exit (no watch loop).
         #[arg(long)]
         once: bool,
-    },
-
-    /// Open the prompt queue on a terminal UI.
-    ///
-    /// The scheduled prompts, editable in place: `e` edits text/session/time,
-    /// `d` cancels, `f` fires now, `r` requeues a finished one, `/` filters,
-    /// `?` lists every key. Needs an interactive terminal — `mdrv-oc` with no
-    /// arguments opens it too. Scriptable equivalents live under
-    /// `session prompt`.
-    Tui {
-        /// OpenCode server URL override (else $MDRV_OC_SERVER_URL, else the
-        /// running service's registration file).
-        #[arg(long, value_name = "URL")]
-        url: Option<String>,
     },
 }
 
@@ -423,7 +409,7 @@ pub enum PromptCommand {
 pub fn run(cli: Cli) -> Result<()> {
     let output = Output::from_flags(cli.json, cli.pretty, cli.quiet);
     let Some(command) = cli.command else {
-        return cmd_bare(!output.is_json());
+        return cmd_bare();
     };
 
     match command {
@@ -587,49 +573,17 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Command::Complete { what } => cmd_complete(cli.db.as_deref(), &what)?,
         Command::Daemon { once } => cmd_daemon(once)?,
-        Command::Tui { url } => {
-            // The console paints the terminal, so there is nothing to serialize.
-            if output.is_json() {
-                bail!(
-                    "`tui` draws to the terminal; drop --json/--pretty (or use `session prompt list`)"
-                );
-            }
-            cmd_tui(url)?
-        }
     }
     Ok(())
 }
 
-/// `mdrv-oc` with no arguments means "open the queue" on a terminal and the
-/// old help elsewhere, so shell snippets that only want to discover the CLI
-/// keep working. A JSON flag means the caller wants text back, so it gets the
-/// help instead of the console. `help` is still an explicit subcommand.
-fn cmd_bare(may_open_console: bool) -> Result<()> {
-    use std::io::IsTerminal;
-    if may_open_console && std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
-        return cmd_tui(None);
-    }
+/// `mdrv-oc` with no arguments prints the long help and exits 2, so shell
+/// snippets that only want to discover the CLI keep working. `help` is still
+/// an explicit subcommand.
+fn cmd_bare() -> Result<()> {
     let help = <Cli as clap::CommandFactory>::command().render_long_help();
     eprint!("{help}");
     std::process::exit(2);
-}
-
-fn cmd_tui(url: Option<String>) -> Result<()> {
-    use std::io::IsTerminal;
-    if !std::io::stdout().is_terminal() {
-        bail!(
-            "the TUI needs an interactive terminal (stdout is not one); try `session prompt list`"
-        );
-    }
-    #[cfg(feature = "tui")]
-    {
-        crate::tui::run(url)
-    }
-    #[cfg(not(feature = "tui"))]
-    {
-        let _ = url;
-        bail!("this build has the `tui` feature disabled; rebuild without --no-default-features")
-    }
 }
 
 // ---------------------------------------------------------------------------
