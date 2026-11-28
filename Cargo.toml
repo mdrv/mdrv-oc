@@ -25,6 +25,21 @@ keywords = ["opencode", "sqlite", "cli", "database", "session"]
 categories = ["command-line-utilities", "database"]
 exclude = ["claude.md", "docs/"]
 
+# cargo-binstall: the release workflow attaches `mdrv-oc-v<version>-<target>`
+# archives to every tag — `.tar.gz` with a top-level `mdrv-oc/` directory on
+# Linux/macOS, `.zip` with the same layout on Windows. These templates point
+# binstall at them; without this it would guess `.tgz`-style names that don't
+# match. Resolves once the crate is on crates.io; until then installs go
+# through scripts/install.sh.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ name }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.'cfg(target_os = "windows")']
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
 [lib]
 # `src/lib.rs` is the default library root; we state it explicitly for clarity.
 path = "src/lib.rs"
