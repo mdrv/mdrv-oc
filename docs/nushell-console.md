@@ -20,16 +20,21 @@ nu nu/console.nu | get selected?.id   # …or take the picked prompt's id
 ```
 
 ```
-arrows / hjkl      move            /          filter (search box, Esc leaves)
-d                  cancel          r          refresh now
-f                  fire now        Enter      return the selected row
+arrows / hjkl      move            d          cancel
+e                  edit in $EDITOR + / -      nudge due ±15 minutes
+f                  fire now        /          filter (search box, Esc leaves)
+r                  refresh now     Enter      return the selected row
 q / ctrl+c         quit
 ```
 
 The table refreshes itself every 5 seconds. `f` moves the highlighted prompt
 one second into the future (`session prompt edit --in 1s`), so the daemon
 delivers it on its next tick; it works on delivered and failed prompts too,
-which makes `f` the requeue button. A failed action (say, cancelling a prompt
+which makes `f` the requeue button. `e` opens the prompt's text in
+`$env.VISUAL` or `$env.EDITOR` and saves it back with
+`session prompt edit --file`; without an editor configured it shows an
+error on the status bar. `+` and `-` shift a pending prompt by 15 minutes
+(they resolve the current due time from the queue, so they can be repeated). A failed action (say, cancelling a prompt
 that was just delivered) shows up as `error: …` on the status bar and the
 console stays open.
 
@@ -42,6 +47,12 @@ console stays open.
 - **Actions** are `session prompt cancel` and `session prompt edit`, bound
   with `tui bind`. Hooks silence the CLI's stdout (printing would draw over
   the screen) and return the fresh rows, which redraws the table in place.
+- **Editing** reuses the same CLI: `e` writes the row's `text` to a temp
+  file, runs `$env.VISUAL`/`$env.EDITOR` on it (`run-external`), and saves
+  with `edit --file`; `+`/`-` recompute the absolute due time from the row's
+  `due_ms` (`into datetime` reads epoch **nanoseconds**, so multiply by
+  1e6; `date to-timezone local` keeps the console honest across zones) and
+  pass `--at`, which is minute-precision.
 - **Filtering** is `tui search --bind /`, scoped to the whole canvas.
 - Creating prompts stays with the CLI (`session prompt … --at/--in`); the
   console is for watching and adjusting the queue.

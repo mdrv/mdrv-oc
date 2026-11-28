@@ -22,6 +22,7 @@ export def rows [] {
         {
             state: "pending",
             due: ($r.due | str substring 5..),
+            due_ms: $r.due_ms,
             id: ($r.id | str substring 4..11),
             job: $r.id,
             session: $r.session,
@@ -34,6 +35,7 @@ export def rows [] {
             state: ($r.state | into string),
             # No due date any more — the finished state takes its slot.
             due: ($r.state | into string),
+            due_ms: null,
             id: ($r.id | str substring 4..11),
             job: $r.id,
             session: $r.session,
@@ -60,6 +62,35 @@ export def fire-now [state] {
     rows
 }
 
+# Shift the highlighted pending prompt by `minutes` (negative pulls it in).
+export def nudge [state, minutes: int] {
+    let row = $state.selected
+    if ($row.due_ms? == null) {
+        error make { msg: "finished prompts have no schedule to nudge" }
+    }
+    let due = ($row.due_ms * 1_000_000
+        | into datetime
+        | date to-timezone local)
+    let at = (($due + ($minutes * 1min)) | format date '%Y-%m-%d %H:%M')
+    ^mdrv-oc session prompt edit $row.job --at $at | ignore
+    rows
+}
+
+# Open the highlighted prompt's text in $env.EDITOR, then save it back.
+export def edit-text [state] {
+    let row = $state.selected
+    let editor = ($env.VISUAL? | default ($env.EDITOR? | default ""))
+    if ($editor | is-empty) {
+        error make { msg: "set $env.EDITOR or $env.VISUAL to edit prompt text" }
+    }
+    let tmp = (mktemp)
+    $row.text | save -f $tmp
+    run-external $editor $tmp
+    ^mdrv-oc session prompt edit $row.job --file $tmp | ignore
+    rm $tmp
+    rows
+}
+
 # The widget tree, without `tui run`, so `tui debug` can drive it headless.
 export def build [] {
     rows
@@ -70,9 +101,13 @@ export def build [] {
     | tui search --bind /
     | tui bind d {|state| cancel $state }
     | tui bind f {|state| fire-now $state }
+    | tui bind e {|state| edit-text $state }
+    | tui bind "+" {|state| nudge $state 15 }
+    | tui bind "=" {|state| nudge $state 15 }
+    | tui bind "-" {|state| nudge $state (-15) }
     | tui bind r {|state| rows }
     | tui bind ctrl+r {|state| rows }
-    | tui label --status "d cancel  f fire now  / filter  r refresh  Enter pick  q quit"
+    | tui label --status "d cancel  f fire now  e edit  +/- nudge 15m  / filter  r refresh  Enter pick  q quit"
 }
 
 def main [] {
