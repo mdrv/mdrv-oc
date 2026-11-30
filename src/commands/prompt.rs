@@ -19,8 +19,8 @@
 // dropped one.
 // ===========================================================================
 
-use crate::commands::util::{Output, prompt_line};
-use anyhow::{Context, Result, bail};
+use crate::commands::util::{prompt_line, Output};
+use anyhow::{bail, Context, Result};
 use mdrv_oc as oc;
 use mdrv_oc::schedule::{self, Job, JobState, ModelRef, Queue};
 use mdrv_oc::server::{self, Endpoint, ServerSession};
@@ -32,6 +32,9 @@ pub(crate) struct PromptArgs {
     pub text: Vec<String>,
     pub file: Option<std::path::PathBuf>,
     pub session: Option<String>,
+    pub new: bool,
+    pub dir: Option<std::path::PathBuf>,
+    pub title: Option<String>,
     pub at: Option<String>,
     pub in_: Option<String>,
     pub agent: Option<String>,
@@ -42,8 +45,6 @@ pub(crate) struct PromptArgs {
 /// `mdrv-oc session prompt [TEXT] ...` — deliver now, or queue for the daemon.
 pub(crate) fn cmd_session_prompt(args: PromptArgs) -> Result<()> {
     let text = resolve_text(&args.text, args.file.as_deref())?;
-    let ep = server::resolve_endpoint(args.url.as_deref())
-        .context("locating the OpenCode server for prompt delivery")?;
 
     // Parse `--at`/`--in` before anything else so a typo fails fast.
     let due_ms = if args.at.is_some() || args.in_.is_some() {
@@ -55,6 +56,24 @@ pub(crate) fn cmd_session_prompt(args: PromptArgs) -> Result<()> {
     } else {
         None
     };
+
+    // `--new` never talks to the server: delivery spawns `opencode run` in
+    // the target directory, so scheduling works while the server is down too.
+    if args.new {
+        let dir = new_dir(&args)?;
+        if let Some(m) = &args.model {
+            parse_model(m)?; // fail on a malformed model now, not at delivery
+        }
+        if let Some(due_ms) = due_ms {
+            schedule_new_job(&dir, args.title, &text, due_ms, args.agent, args.model)?;
+        } else {
+            deliver_new_now(&dir, args.title, args.agent, args.model, &text)?;
+        }
+        return Ok(());
+    }
+
+    let ep = server::resolve_endpoint(args.url.as_deref())
+        .context("locating the OpenCode server for prompt delivery")?;
 
     let target = resolve_target(&ep, args.session.as_deref())?;
 
@@ -242,6 +261,7 @@ fn schedule_job(
         due_ms,
         session_id: target.id.clone(),
         session_title: target.title.clone(),
+        new_dir: None,
         text: text.to_owned(),
         agent,
         model,
@@ -274,6 +294,164 @@ fn schedule_job(
     Ok(())
 }
 
+/// `--dir` for `--new`, canonicalized and validated when the prompt is
+/// scheduled, so a typo fails now rather than at delivery time.
+fn new_dir(args: &PromptArgs) -> Result<String> {
+    let input = args.dir.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("--new needs --dir <DIR>: where should the new session live?")
+    })?;
+    let dir = oc::pathutil::normalize_directory(&input.to_string_lossy())?;
+    if !dir.is_dir() {
+        anyhow::bail!("--dir {}: no such directory", dir.display());
+    }
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+/// The `opencode` binary to drive for `--new` sessions. Overridable for
+/// daemons whose PATH differs from the user's shell.
+fn opencode_bin() -> String {
+    std::env::var("MDRV_OC_OPENCODE_BIN")
+        .ok()
+        .filter(|b| !b.trim().is_empty())
+        .unwrap_or_else(|| "opencode".to_owned())
+}
+
+/// Create a session and deliver `text` as its first turn by running
+/// `opencode run` in `dir` (cwd is how the project is chosen). Returns the
+/// created session's id when the run's JSON event stream carries one.
+fn run_new_session(
+    bin: &str,
+    dir: &str,
+    title: Option<&str>,
+    agent: Option<&str>,
+    model: Option<&str>,
+    text: &str,
+) -> Result<Option<String>> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("run").arg("--format").arg("json");
+    if let Some(t) = title {
+        cmd.arg("--title").arg(t);
+    }
+    if let Some(a) = agent {
+        cmd.arg("--agent").arg(a);
+    }
+    if let Some(m) = model {
+        cmd.arg("--model").arg(m);
+    }
+    // `--` so a prompt that starts with `-` is not read as flags.
+    cmd.arg("--").arg(text);
+    cmd.current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = cmd
+        .output()
+        .with_context(|| format!("running {bin} run in {dir}"))?;
+    if !out.status.success() {
+        let mut detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        if detail.is_empty() {
+            detail = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        }
+        return Err(oc::error::Error::External {
+            cmd: format!("{bin} run (in {dir})"),
+            detail,
+        }
+        .into());
+    }
+    Ok(first_session_id(&out.stdout))
+}
+
+/// First `"sessionID"` in the run's newline-delimited JSON event stream.
+/// Non-JSON lines are skipped; no match means the id is unknown.
+fn first_session_id(stdout: &[u8]) -> Option<String> {
+    for line in String::from_utf8_lossy(stdout).lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(id) = v.get("sessionID").and_then(|s| s.as_str()) {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+/// Immediate `--new` delivery: spawn, then confirm with the created id.
+fn deliver_new_now(
+    dir: &str,
+    title: Option<String>,
+    agent: Option<String>,
+    model: Option<String>,
+    text: &str,
+) -> Result<()> {
+    let bin = opencode_bin();
+    println!("▸ creating a session in {dir} ({bin} run)…");
+    let created = run_new_session(
+        &bin,
+        dir,
+        title.as_deref(),
+        agent.as_deref(),
+        model.as_deref(),
+        text,
+    )?;
+    match created {
+        Some(id) => println!("✓ created {id} in {dir}"),
+        None => println!("✓ created a session in {dir}"),
+    }
+    Ok(())
+}
+
+/// Queue a `--new` job: delivery creates the session in `dir` and sends the
+/// text as its first turn. No session exists yet, so `session_id` stays
+/// empty until delivery backfills it from the run's output.
+fn schedule_new_job(
+    dir: &str,
+    title: Option<String>,
+    text: &str,
+    due_ms: i64,
+    agent: Option<String>,
+    model: Option<String>,
+) -> Result<()> {
+    let model = model
+        .map(|m| parse_model(&m))
+        .transpose()?
+        .map(|(provider, id)| ModelRef { provider, id });
+
+    let mut job = Job {
+        id: String::new(),
+        created_ms: schedule::now_ms(),
+        due_ms,
+        session_id: String::new(),
+        session_title: title,
+        new_dir: Some(dir.to_owned()),
+        text: text.to_owned(),
+        agent,
+        model,
+        state: JobState::Pending,
+        attempts: 0,
+        last_attempt_ms: None,
+        last_error: None,
+        done_ms: None,
+    };
+
+    let job_id = Queue::with_locked(|q| {
+        job.id = q.new_job_id();
+        q.jobs.push(job.clone());
+        Ok(job.id.clone())
+    })?;
+
+    warn_if_past(due_ms);
+    if !schedule::daemon_running() {
+        eprintln!(
+            "⚠ no mdrv-oc daemon is running — the prompt will wait until you start one:\n  mdrv-oc daemon"
+        );
+    }
+    println!(
+        "⏱ scheduled {job_id} → new session in {dir} due {}",
+        schedule::format_ms(due_ms)
+    );
+    Ok(())
+}
+
 /// `session prompt list` — pending first (soonest due at top), then finished.
 pub(crate) fn cmd_prompt_list(output: Output) -> Result<()> {
     let q = Queue::load()?;
@@ -296,6 +474,7 @@ pub(crate) fn cmd_prompt_list(output: Output) -> Result<()> {
             "due": schedule::format_ms(j.due_ms),
             "due_ms": j.due_ms,
             "session": j.session_id,
+            "dir": j.new_dir,
             "title": j.session_title,
             "text": j.text,
             "attempts": j.attempts,
@@ -306,6 +485,7 @@ pub(crate) fn cmd_prompt_list(output: Output) -> Result<()> {
             "id": j.id,
             "state": j.state,
             "session": j.session_id,
+            "dir": j.new_dir,
             "title": j.session_title,
             "text": j.text,
             "last_error": j.last_error,
@@ -333,8 +513,8 @@ pub(crate) fn cmd_prompt_list(output: Output) -> Result<()> {
                     "  {}  {}  {} [{}]\n        {}{}",
                     j.id,
                     schedule::format_ms(j.due_ms),
-                    j.session_title.as_deref().unwrap_or("?"),
-                    j.session_id,
+                    job_label(j),
+                    job_target(j),
                     first_line(&j.text, 90),
                     retry,
                 );
@@ -352,8 +532,8 @@ pub(crate) fn cmd_prompt_list(output: Output) -> Result<()> {
                     "  {}  {}  {} [{}]  {}",
                     j.id,
                     state,
-                    j.session_title.as_deref().unwrap_or("?"),
-                    j.session_id,
+                    job_label(j),
+                    job_target(j),
                     first_line(&j.text, 60),
                 );
                 if let Some(err) = &j.last_error {
@@ -364,6 +544,25 @@ pub(crate) fn cmd_prompt_list(output: Output) -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// Where a prompt lands: the target session id — or, for a `--new` job that
+/// has not run yet, the directory its session will be created in.
+fn job_target(j: &Job) -> String {
+    match &j.new_dir {
+        Some(dir) if j.session_id.is_empty() => format!("new in {dir}"),
+        _ => j.session_id.clone(),
+    }
+}
+
+/// The job's display label: the session title, or a fallback for `--new`
+/// jobs (no title was asked for) and old-style jobs alike.
+fn job_label(j: &Job) -> &str {
+    match j.session_title.as_deref() {
+        Some(t) => t,
+        None if j.new_dir.is_some() => "(new session)",
+        None => "?",
+    }
 }
 
 /// `session prompt cancel <id|prefix>`
@@ -434,6 +633,22 @@ pub(crate) fn cmd_prompt_edit(args: EditArgs, output: Output) -> Result<()> {
         ),
         (None, None) => None,
     };
+
+    // A --new job has no session id yet; reject a swap before the (possibly
+    // unreachable) server is queried. update_job re-checks under the lock.
+    if args.session.is_some() {
+        let creates_session = Queue::load().ok().and_then(|q| {
+            q.find_job(&args.id)
+                .ok()
+                .map(|idx| q.jobs[idx].new_dir.is_some())
+        });
+        if creates_session == Some(true) {
+            bail!(
+                "job {} creates a new session; it has no session id to retarget — cancel it and schedule a new one",
+                args.id
+            );
+        }
+    }
 
     let session = args
         .session
@@ -549,16 +764,15 @@ pub(crate) fn cmd_session_list_server(
         Some(dir) => server::sessions_in(&ep, dir, limit)?,
         None => server::sessions(&ep, limit)?,
     };
-    let payload = serde_json::json!(
-        list.iter()
-            .map(|s| serde_json::json!({
-                "id": s.id,
-                "title": s.title,
-                "directory": s.directory,
-                "updated_ms": s.updated_ms,
-            }))
-            .collect::<Vec<_>>()
-    );
+    let payload = serde_json::json!(list
+        .iter()
+        .map(|s| serde_json::json!({
+            "id": s.id,
+            "title": s.title,
+            "directory": s.directory,
+            "updated_ms": s.updated_ms,
+        }))
+        .collect::<Vec<_>>());
     output.emit(&payload, || {
         if list.is_empty() {
             println!("(no sessions)");
@@ -641,7 +855,7 @@ fn tick_once() -> Result<()> {
 
     // Phase 2: deliver outside the lock. Endpoint resolution is per-tick so a
     // server that starts *later* is picked up automatically.
-    let mut outcomes: Vec<(String, Option<String>)> = Vec::new(); // (id, error?)
+    let mut outcomes: Vec<(String, Result<Option<String>, String>)> = Vec::new(); // (id, created-session-id | error)
     let ep = match server::resolve_endpoint(None) {
         Ok(ep) => Some(ep),
         Err(e) => {
@@ -650,35 +864,48 @@ fn tick_once() -> Result<()> {
         }
     };
     for job in &claimed {
-        let err = match ep.as_ref() {
-            None => Some("no OpenCode server reachable".to_owned()),
-            Some(ep) => deliver_job(ep, job).err().map(|e| format!("{e:#}")),
+        let outcome = match (ep.as_ref(), job.new_dir.as_deref()) {
+            // A --new job delivers via `opencode run` in its directory —
+            // no server needed, so it fires even while the server is down.
+            (_, Some(dir)) => deliver_new_job(job, dir).map_err(|e| format!("{e:#}")),
+            (None, None) => Err("no OpenCode server reachable".to_owned()),
+            (Some(ep), None) => deliver_job(ep, job).map_err(|e| format!("{e:#}")),
         };
-        match &err {
-            None => eprintln!(
+        match &outcome {
+            Ok(Some(created)) => eprintln!(
+                "✓ delivered {} → new session {} ({})",
+                job.id,
+                created,
+                job.new_dir.as_deref().unwrap_or("?")
+            ),
+            Ok(None) => eprintln!(
                 "✓ delivered {} → {} ({})",
                 job.id,
                 job.session_title.as_deref().unwrap_or("?"),
                 job.session_id
             ),
-            Some(e) => eprintln!("✗ {} failed: {e}", job.id),
+            Err(e) => eprintln!("✗ {} failed: {e}", job.id),
         }
-        outcomes.push((job.id.clone(), err));
+        outcomes.push((job.id.clone(), outcome));
     }
 
     // Phase 3: record outcomes under the lock.
     Queue::with_locked(|q| {
-        for (id, err) in &outcomes {
+        for (id, outcome) in &outcomes {
             let Some(job) = q.jobs.iter_mut().find(|j| &j.id == id) else {
                 continue;
             };
-            match err {
-                None => {
+            match outcome {
+                Ok(created) => {
                     job.state = JobState::Delivered;
                     job.done_ms = Some(schedule::now_ms());
                     job.last_error = None;
+                    // A --new job learns its session id from its run.
+                    if let Some(created) = created {
+                        job.session_id = created.clone();
+                    }
                 }
-                Some(e) => {
+                Err(e) => {
                     job.last_error = Some(e.clone());
                     if job.attempts >= schedule::MAX_ATTEMPTS {
                         job.state = JobState::Failed;
@@ -695,7 +922,7 @@ fn tick_once() -> Result<()> {
 }
 
 /// Deliver one job: optional agent/model switch, then the prompt POST.
-fn deliver_job(ep: &Endpoint, job: &Job) -> anyhow::Result<()> {
+fn deliver_job(ep: &Endpoint, job: &Job) -> anyhow::Result<Option<String>> {
     if let Some(agent) = &job.agent {
         server::switch_agent(ep, &job.session_id, agent)
             .with_context(|| format!("switching agent to {agent:?}"))?;
@@ -704,5 +931,120 @@ fn deliver_job(ep: &Endpoint, job: &Job) -> anyhow::Result<()> {
         server::switch_model(ep, &job.session_id, &m.provider, &m.id)
             .with_context(|| format!("switching model to {}/{}", m.provider, m.id))?;
     }
-    server::prompt(ep, &job.session_id, &job.text).context("prompt delivery failed")
+    server::prompt(ep, &job.session_id, &job.text).context("prompt delivery failed")?;
+    Ok(None)
+}
+
+/// Deliver a `--new` job: spawn `opencode run` in the job's directory and
+/// return the created session's id for backfilling.
+fn deliver_new_job(job: &Job, dir: &str) -> anyhow::Result<Option<String>> {
+    let model = job
+        .model
+        .as_ref()
+        .map(|m| format!("{}/{}", m.provider, m.id));
+    run_new_session(
+        &opencode_bin(),
+        dir,
+        job.session_title.as_deref(),
+        job.agent.as_deref(),
+        model.as_deref(),
+        &job.text,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_session_id_reads_the_event_stream() {
+        // Non-JSON lines are skipped; the first sessionID wins.
+        let out = concat!(
+            "starting…\n",
+            r#"{"type":"step_start"}"#,
+            "\n",
+            r#"{"type":"session.created","sessionID":"ses_created"}"#,
+            "\n",
+            r#"{"type":"session.created","sessionID":"ses_other"}"#,
+            "\n",
+        );
+        assert_eq!(
+            first_session_id(out.as_bytes()).as_deref(),
+            Some("ses_created")
+        );
+        assert!(first_session_id(b"").is_none());
+        assert!(first_session_id(b"no json here").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_new_session_spawns_in_dir_and_parses_the_id() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("mdrv-oc-new-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let bin = tmp.join("fake-opencode");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nprintf '{\"type\":\"session.created\",\"sessionID\":\"ses_fake\"}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let id = run_new_session(
+            bin.to_str().unwrap(),
+            tmp.to_str().unwrap(),
+            Some("t"),
+            Some("build"),
+            Some("p/m"),
+            "hello",
+        )
+        .unwrap();
+        assert_eq!(id.as_deref(), Some("ses_fake"));
+
+        // A failing child surfaces its output through Error::External.
+        std::fs::write(&bin, "#!/bin/sh\necho boom >&2\nexit 3\n").unwrap();
+        let err = run_new_session(
+            bin.to_str().unwrap(),
+            tmp.to_str().unwrap(),
+            None,
+            None,
+            None,
+            "hello",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("boom"));
+
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    fn args(dir: Option<std::path::PathBuf>) -> PromptArgs {
+        PromptArgs {
+            text: vec!["hi".into()],
+            file: None,
+            session: None,
+            new: true,
+            dir,
+            title: None,
+            at: None,
+            in_: None,
+            agent: None,
+            model: None,
+            url: None,
+        }
+    }
+
+    #[test]
+    fn new_dir_requires_an_existing_directory() {
+        assert!(new_dir(&args(None)).is_err()); // --dir missing
+
+        let missing = Some(std::path::PathBuf::from("/no-such-mdrv-oc-test-dir"));
+        assert!(new_dir(&args(missing)).is_err());
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            new_dir(&args(Some(dir.clone()))).unwrap(),
+            dir.to_string_lossy()
+        );
+    }
 }

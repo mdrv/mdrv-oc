@@ -166,6 +166,11 @@ mdrv-oc session prompt -s ses_ff67b028 run the full test suite
 # schedule one-shots (--at / --in); the daemon delivers when due
 mdrv-oc session prompt -s ses_ff67b028 --at "tomorrow 07:00" nightly refactor pass
 mdrv-oc session prompt -s ses_ff67b028 --in 45m poke the CI branch
+
+# create a fresh session in a project (--new); delivery runs `opencode run`
+# there, so scheduling and delivery work without a running server
+mdrv-oc session prompt --new --dir /g/pi27 --title "nightly sweep" --at "tomorrow 07:00" run the full test suite and report failures
+
 mdrv-oc daemon                        # foreground watcher (ctrl-c to stop)
 
 # housekeeping
@@ -201,6 +206,14 @@ highlighted prompt. See
 - **Agent/model switching is opt-in**: `--agent NAME` / `--model PROVIDER/ID`
   switch the target session right before the prompt; otherwise the session
   keeps its current setup (no hardcoded model map).
+- **`--new` creates the session it prompts**: `session prompt --new --dir DIR`
+  schedules (or delivers) the prompt as the *first turn of a new session*
+  created by running `opencode run` in `DIR` — the directory *is* the project,
+  so no running server is needed at schedule or delivery time. `--title`
+  names the session; `--agent`/`--model` are passed through to the run.
+  Until delivery the job has no session id, so retargeting it with
+  `session prompt edit --session` is refused (retime and rewrite are fine),
+  and after delivery `list` shows the created session's id.
 - Quirk: a prompt whose *first word* is literally `list`, `cancel` or `edit`
   parses as a subcommand — pass that text via `--file` instead.
 - `session prompt edit` takes its text from `--text`, `--file`/`-`, and changes

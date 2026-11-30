@@ -18,10 +18,10 @@ use clap::{Parser, Subcommand};
 use mdrv_oc as oc;
 
 use crate::commands::{
-    EditArgs, Output, PromptArgs, cmd_daemon, cmd_project_list, cmd_project_show,
-    cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list, cmd_session_export, cmd_session_import,
-    cmd_session_inspect, cmd_session_list, cmd_session_list_server, cmd_session_move,
-    cmd_session_prompt, cmd_session_show, cmd_session_sync, first_line, open_db,
+    cmd_daemon, cmd_project_list, cmd_project_show, cmd_prompt_cancel, cmd_prompt_edit,
+    cmd_prompt_list, cmd_session_export, cmd_session_import, cmd_session_inspect, cmd_session_list,
+    cmd_session_list_server, cmd_session_move, cmd_session_prompt, cmd_session_show,
+    cmd_session_sync, first_line, open_db, EditArgs, Output, PromptArgs,
 };
 
 // ---------------------------------------------------------------------------
@@ -312,9 +312,25 @@ pub enum SessionCommand {
         file: Option<PathBuf>,
 
         /// Target session: exact id or unique id prefix. Omit to pick
-        /// interactively from the server's session list.
-        #[arg(short, long, value_name = "ID")]
+        /// interactively from the server's session list. Incompatible with
+        /// --new (which creates a session instead of finding one).
+        #[arg(short, long, value_name = "ID", conflicts_with = "new")]
         session: Option<String>,
+
+        /// Create a new session in --dir and deliver the prompt as its first
+        /// turn: delivery runs `opencode run` in that directory, so no running
+        /// server is needed at schedule or delivery time.
+        #[arg(long)]
+        new: bool,
+
+        /// Directory for --new: the OpenCode project the new session belongs
+        /// to. Validated when the prompt is scheduled.
+        #[arg(long, value_name = "DIR", requires = "new")]
+        dir: Option<PathBuf>,
+
+        /// Title for the session created by --new.
+        #[arg(long, value_name = "TITLE", requires = "new")]
+        title: Option<String>,
 
         /// Deliver at this local time: RFC3339, "YYYY-MM-DD HH:MM", "HH:MM"
         /// (today if still future, else tomorrow), or "tomorrow HH:MM".
@@ -516,6 +532,9 @@ pub fn run(cli: Cli) -> Result<()> {
                 text,
                 file,
                 session,
+                new,
+                dir,
+                title,
                 at,
                 in_,
                 agent,
@@ -549,6 +568,9 @@ pub fn run(cli: Cli) -> Result<()> {
                     text,
                     file,
                     session,
+                    new,
+                    dir,
+                    title,
                     at,
                     in_,
                     agent,

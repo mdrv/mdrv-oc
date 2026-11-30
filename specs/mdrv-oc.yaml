@@ -95,11 +95,17 @@ commands:
         flags:
           --file=: Read the prompt text from this file ("-" = stdin)
           -s, --session=: Target session id (or unique id prefix); omit to pick interactively
+          --new: Create a new session in --dir instead of prompting a running one
+          --dir=: Directory for --new: the project the new session lives in
+          --title=: Title for the session created by --new
           --at=: Deliver at this local time (RFC3339, "YYYY-MM-DD HH:MM", "HH:MM", "tomorrow HH:MM")
           --in=: Deliver after this duration (90s, 45m, 2h, 1d, 1h30m)
           --agent=: Switch the session to this agent before prompting
           --model=: Switch the session to this model (PROVIDER/ID) before prompting
           --url=: OpenCode server URL override (else $MDRV_OC_SERVER_URL, else the running service)
+        completion:
+          flag:
+            dir: ["$directories"]
         commands:
           - name: list
             description: List scheduled and recent prompts

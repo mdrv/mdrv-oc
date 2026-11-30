@@ -75,6 +75,12 @@ pub struct Job {
     pub session_id: String,
     #[serde(default)]
     pub session_title: Option<String>,
+    /// For `--new` jobs: the directory to create the session in (canonical).
+    /// Delivery runs `opencode run` there instead of POSTing to the server,
+    /// and `session_id` is backfilled from the created session afterwards —
+    /// until then it stays empty, because no session exists yet.
+    #[serde(default)]
+    pub new_dir: Option<String>,
     pub text: String,
     /// Switch the session to this agent before prompting (agreed: only when
     /// the user asked for it).
@@ -365,6 +371,15 @@ impl Queue {
             job.text = text.clone();
         }
         if let Some(session) = &patch.session {
+            if job.new_dir.is_some() {
+                return Err(Error::InvalidInput {
+                    msg: format!(
+                        "job {} creates a new session in {}; it has no session id to retarget — cancel it and schedule a new one",
+                        job.id,
+                        job.new_dir.as_deref().unwrap_or("?")
+                    ),
+                });
+            }
             if session.id.trim().is_empty() {
                 return Err(Error::InvalidInput {
                     msg: "session id is empty".into(),
@@ -831,6 +846,7 @@ mod tests {
             due_ms: due,
             session_id: "ses_x".into(),
             session_title: None,
+            new_dir: None,
             text: "hi".into(),
             agent: None,
             model: None,
@@ -1061,6 +1077,35 @@ mod tests {
         assert_eq!(copy.attempts, 0);
         assert_eq!(q.jobs.len(), 2);
         assert_eq!(q.jobs[0].state, JobState::Failed);
+    }
+
+    #[test]
+    fn session_swap_is_refused_for_a_new_session_job() {
+        let mut q = Queue::default();
+        let mut j = job("sch_new", JobState::Pending, 1, 0, None);
+        j.new_dir = Some("/g/pi27".into());
+        q.jobs.push(j);
+        let expect = JobExpect::of(&q.jobs[0]);
+
+        let swap = JobPatch {
+            text: None,
+            session: Some(SessionSwap {
+                id: "ses_other".into(),
+                title: None,
+            }),
+            due_ms: None,
+        };
+        assert!(q.update_job(0, &expect, &swap).is_err());
+
+        // Text and due edits stay allowed for --new jobs.
+        let tweak = JobPatch {
+            text: Some("again".into()),
+            session: None,
+            due_ms: Some(9),
+        };
+        assert!(q.update_job(0, &expect, &tweak).is_ok());
+        assert_eq!(q.jobs[0].text, "again");
+        assert_eq!(q.jobs[0].due_ms, 9);
     }
 
     #[test]

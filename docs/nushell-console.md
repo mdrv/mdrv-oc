@@ -43,7 +43,10 @@ console stays open.
 - **Rows** come from `mdrv-oc session prompt list --json`, pending first, then
   the 20 most recent finished prompts. Each row keeps the full prompt `text`,
   so the preview pane shows it without another CLI call; the visible `id` is
-  a short prefix, while the row record carries the full id in `job`.
+  a short prefix, while the row record carries the full id in `job`. Jobs
+  scheduled with `--new` have an empty `session` until they run (their `dir`
+  field names the project the session will be created in), so the session
+  column is blank for them — cancelling, retiming, and firing still work.
 - **Actions** are `session prompt cancel` and `session prompt edit`, bound
   with `tui bind`. Hooks silence the CLI's stdout (printing would draw over
   the screen) and return the fresh rows, which redraws the table in place.
