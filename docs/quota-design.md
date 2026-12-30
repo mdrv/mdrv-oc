@@ -430,29 +430,36 @@ it has a default, so the file is optional:
 
 ```toml
 [quota]
-interval_secs = 60 # default fetch interval
+interval_secs = 60 # default minimum seconds between fetches
+warn_pct = 97      # warn threshold, percent used
+stop_pct = 99      # stop (interrupt) threshold, percent used
 
-[quota.guard]
-enabled = false # opt-in: the guard steers and interrupts running sessions
-warn_pct = 97
-stop_pct = 99
-subagents = "warn" # warn | interrupt | ignore
-hold_scheduled = true # keep scheduled prompts for a stopped provider pending
-
-[quota.format] # text design — see §6.6
-line = "{label} {status} · ⏰ {reset} · {ago}{stale}"
+[quota.format] # text design — see §6.6; omitted names fall back to the built-ins
+line = "{label} {mark}{pct}{reset_in}{stale}{error}"
 
 [quota.providers.zai-coding-plan] # per-provider overrides
-warn_pct = 90
+warn_pct = 90       # e.g. warn earlier on this one
+stop_pct = 97       # and interrupt earlier too
+interval_secs = 120
+enabled = false     # turn a source off without deleting it
 
-[quota.sources.kiro] # command plugin, run with bun
-command = ["bun", "~/quota-plugins/kiro.ts"]
+[quota.commands.kiro] # command plugin: prints one snapshot as JSON on stdout
+command = ["bun", "run", "~/quota-plugins/kiro.ts"] # bun ≥ 1.5 directly, no compile step
+label = "Kiro"
 interval_secs = 300
 ```
 
 `mdrv-oc config path | get KEY | set KEY VALUE | unset KEY` edit it through
 `toml_edit`, which preserves comments, key order and formatting, so a GUI or
-the Nushell console can edit the same file afterwards.
+the Nushell console can edit the same file afterwards. `set` re-validates the
+whole document, so an unknown key or a bad value is rejected before writing.
+
+**Shipped note (Phase 1, 2026-12-30):** the guard keys moved up — thresholds
+live in `[quota]` (global) and `[quota.providers.<id>]` (per provider); there
+is no `[quota.guard]` table yet and the guard itself is Phase 2. Command
+plugins are `[quota.commands.<id>]` (not `[quota.sources.*]`), and a plugin's
+`provider`/`label`/`level` may be omitted — the entry names them and
+mdrv-oc recomputes the level.
 
 Snapshots: `~/.local/state/mdrv-oc/quota.json` (one object per provider),
 written atomically behind the daemon lock; `quota.lock` serializes `check`
@@ -509,14 +516,19 @@ guard runs before that early return.
 ### 6.8 CLI
 
 ```
-mdrv-oc quota check   [PROVIDER…] [--refresh] [--format line|detail|json] [--template T] [--json|--pretty]
-mdrv-oc quota status  [PROVIDER…] [--offline] [--max-age SECS] [--format …]   # snapshot; refreshes only when stale
-mdrv-oc quota list                 # sources found, credential origin, level, interval
-mdrv-oc quota test    SPEC.toml    [--fixture RESPONSE.json]                  # parser against a saved body, no network
-mdrv-oc quota watch   [--once] [--interval SECS]
+mdrv-oc quota check   [PROVIDER…] [--format NAME] [--template T] [--color auto|always|never]
+mdrv-oc quota status  [PROVIDER…] [--offline] [--max-age SECS] [--format …]
+mdrv-oc quota list
+mdrv-oc quota test    --spec FILE [--fixture RESPONSE.json] [--http-status N]
 mdrv-oc config path | get KEY | set KEY VALUE | unset KEY
-mdrv-oc daemon                     # prompt scheduler + guard
 ```
+
+Shipped exactly like this in Phase 1. Exit code of `check`/`status`/`test`
+follows the worst level: 0 ok, 3 warn, 4 stop, 5 unknown. `--json`/`--pretty`
+print the snapshot contract. Dropped for now: `quota watch` (the guard in
+the daemon supersedes it); `--refresh` folded into `status`'s staleness rule.
+`check`/`status` take PROVIDERs by id, alias or unique prefix; completion via
+`__complete providers`, editable keys via `__complete configkeys`.
 
 `console.nu` gets the `line` template in its footer; `specs/mdrv-oc.yaml`
 gains the `quota` and `config` subtrees.
@@ -562,13 +574,17 @@ Phase 1 (baseline after the deps update: 7 166 968 B, `x86_64-unknown-linux-gnu`
 
 ## 9. Delivery plan
 
-1. **Config + core + CLI** — `config.toml` (`toml_edit`), model, spec engine,
-   credentials, store, templates, `config` and `quota check/status/list/test`,
-   built-ins zai + zaleris (both with the live responses above as fixtures),
-   openkodo (documented shape), copilot/kimi/neuralwatt ported from
-   `oc-quota`. Unit tests per spec with recorded bodies and parser edge cases
-   (missing window, error envelope, `where` fallback, division by zero).
-2. **Guard** — daemon integration, session mapping, steer/interrupt, dedupe,
+1. **Config + core + CLI** *(done 2026-12-30)* — `config.toml` (`toml_edit`),
+   model, spec engine, credentials, store, templates, `config` and
+   `quota check/status/list/test`, built-ins zai + zaleris (both with the
+   live responses above as fixtures) and openkodo (documented shape).
+   Unit tests per spec with recorded bodies and parser edge cases (missing
+   window, error envelope, `where` fallback, division by zero). Deviations
+   from this document: thresholds under `[quota]`/`[quota.providers.<id>]`,
+   plugins under `[quota.commands.<id>]`, no `quota watch`. Not yet:
+   copilot/kimi/neuralwatt ports from `oc-quota` (Phase 3 plugin material).
+2. **Guard** — daemon integration, session mapping, steer (warn ≥ `warn_pct`)
+   and interrupt (≥ `stop_pct`, default 99), dedupe per session and window,
    scheduled-job hold; tests against a `std::net::TcpListener` mock of the
    OpenCode API. One manual end-to-end run on a throwaway session to confirm
    a steered synthetic message is read mid-turn.

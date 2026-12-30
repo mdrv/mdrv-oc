@@ -245,6 +245,79 @@ highlighted prompt. See
 - Not carried by the export format: todos, share URLs, pending inputs,
   `parent_id` linkage. None of these block continuing a session.
 
+## Quota
+
+mdrv-oc reads your LLM provider quotas and tells you how close to the limit
+you are — `zai-coding-plan` (GLM), `zaleris` and `openkodo` are built in, and
+any other provider is one TOML file away (no code).
+
+```sh
+mdrv-oc quota check                # ask every provider now, store the readings
+mdrv-oc quota check zai zaleris    # providers by id, alias or unique prefix
+mdrv-oc quota status               # cached readings; refresh only what is stale
+mdrv-oc quota status --offline     # cached readings, no network at all
+mdrv-oc quota list                 # sources in effect + where keys come from
+mdrv-oc quota check --format detail        # per-window table with bars
+mdrv-oc quota check --template '{label} {pct}'   # any template ({bar} {reset_in} …)
+
+# try a spec against a recorded response, no network needed
+mdrv-oc quota test --spec ./myprovider.toml --fixture response.json
+```
+
+The exit code follows the worst level — `0` ok, `3` warn, `4` stop, `5`
+unknown — so scripts and tab bars can react without parsing output. A guard
+that warns *running agents* before the quota is up (steer at `warn_pct`,
+interrupt at `stop_pct`) is planned on top of these readings; the design
+lives in [docs/quota-design.md](docs/quota-design.md).
+
+### Quota configuration
+
+One TOML file (`config path` prints where; `config get/set/unset` edit it in
+place, comments preserved):
+
+```sh
+mdrv-oc config set quota.warn_pct 90                     # global thresholds …
+mdrv-oc config set quota.providers.zaleris.warn_pct 80   # …or per provider
+mdrv-oc config set quota.providers.zaleris.stop_pct 95
+mdrv-oc config set quota.providers.zaleris.interval_secs 120
+mdrv-oc config set quota.commands.kiro.command '["bun", "run", "~/x/kiro.ts"]'
+```
+
+```toml
+[quota]
+warn_pct = 97        # warn threshold, percent used (default 97)
+stop_pct = 99        # stop threshold, percent used (default 99)
+interval_secs = 60   # minimum seconds between fetches
+
+[quota.providers.zaleris]
+warn_pct = 90        # per-provider overrides, e.g. warn at 90 …
+stop_pct = 97        # …and stop at 97
+interval_secs = 300
+
+[quota.commands.kiro]  # a command plugin: prints one snapshot as JSON
+command = ["bun", "run", "~/x/kiro.ts"]  # bun ≥ 1.5 runs TS directly
+label = "Kiro"
+```
+
+- **API keys are never printed, logged or stored by mdrv-oc.** Per provider
+  the key is resolved from: the running OpenCode server (provider
+  `settings.apiKey`, then the credential API), `~/.config/opencode/opencode.json{c}`,
+  the OpenCode credential DB, `auth.json`, the provider's environment
+  variables (`$ZHIPU_API_KEY`, `$ZALERIS_API_KEY`, `$OPENKODO_API_KEY`), and
+  finally the spec's `[[credentials]]` env/command entries.
+- **A new provider is a file, not code**: drop a spec like
+  `src/quota/builtins/zaleris.toml` into the spec dir (`quota.d/` next to the
+  config) and it shows up in `quota list`. A spec describes the request, the
+  header the key goes into, which JSON paths hold the numbers, exhausted
+  rules, and windows; computed percentages use a small expression language
+  (`used_pct = { expr = "100 * (1 - total / (plan + exchanged))", vars = { … } }`).
+- Paths: config `$MDRV_OC_CONFIG` > `$XDG_CONFIG_HOME/mdrv-oc/config.toml`
+  (`~/.config/…`); specs `<config dir>/quota.d/*.toml`; store
+  `$XDG_STATE_HOME/mdrv-oc/quota.json` (`$MDRV_OC_STATE_DIR` overrides).
+- Output is coloured only on a terminal (`--color always|never` to force);
+  `--json`/`--pretty` print the snapshot contract (`schema`, `windows[]`,
+  `level`, `fetched_at_ms`, …) that command plugins must print on stdout too.
+
 ## Safety
 
 OpenCode's DB runs in WAL mode. **Quit every running OpenCode process** before
