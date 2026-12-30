@@ -6,12 +6,16 @@
 // handlers share (output mode, DB opening, prompts, formatting).
 // ---------------------------------------------------------------------------
 
+mod config;
 mod project;
 mod prompt;
+mod quota;
 mod session;
 pub(crate) mod util;
 
+pub(crate) use config::{cmd_config_get, cmd_config_path, cmd_config_set, cmd_config_unset};
 pub(crate) use project::{cmd_project_list, cmd_project_show};
+pub(crate) use quota::{cmd_quota_check, cmd_quota_list, cmd_quota_status, cmd_quota_test};
 pub(crate) use prompt::{
     EditArgs, PromptArgs, cmd_daemon, cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list,
     cmd_session_list_server, cmd_session_prompt, first_line,

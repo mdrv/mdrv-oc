@@ -18,10 +18,12 @@ use clap::{Parser, Subcommand};
 use mdrv_oc as oc;
 
 use crate::commands::{
-    cmd_daemon, cmd_project_list, cmd_project_show, cmd_prompt_cancel, cmd_prompt_edit,
-    cmd_prompt_list, cmd_session_export, cmd_session_import, cmd_session_inspect, cmd_session_list,
+    EditArgs, Output, PromptArgs, cmd_config_get, cmd_config_path, cmd_config_set,
+    cmd_config_unset, cmd_daemon, cmd_project_list, cmd_project_show, cmd_prompt_cancel,
+    cmd_prompt_edit, cmd_prompt_list, cmd_quota_check, cmd_quota_list, cmd_quota_status,
+    cmd_quota_test, cmd_session_export, cmd_session_import, cmd_session_inspect, cmd_session_list,
     cmd_session_list_server, cmd_session_move, cmd_session_prompt, cmd_session_show,
-    cmd_session_sync, first_line, open_db, EditArgs, Output, PromptArgs,
+    cmd_session_sync, first_line, open_db,
 };
 
 // ---------------------------------------------------------------------------
@@ -33,10 +35,11 @@ use crate::commands::{
 #[command(
     name = "mdrv-oc",
     version,
-    about = "Inspect and manipulate the OpenCode SQLite database",
-    long_about = "Inspect and manipulate the OpenCode SQLite database.\n\
-                  Move sessions between directories, or export/import them in \
-                  bulk for device-to-device transfer. See README.md for background."
+    about = "OpenCode database tools, a prompt scheduler and an LLM quota guard",
+    long_about = "OpenCode database tools, a prompt scheduler and an LLM quota guard.\n\
+                  Move sessions between directories, schedule prompts to the running \
+                  server, and watch LLM provider quotas — the quota guard warns running \
+                  agents before the quota runs out. See README.md for background."
 )]
 pub struct Cli {
     /// Emit machine-readable JSON instead of human text.
@@ -72,6 +75,18 @@ pub enum Command {
     Project {
         #[command(subcommand)]
         action: ProjectCommand,
+    },
+
+    /// Check and report LLM provider quotas.
+    Quota {
+        #[command(subcommand)]
+        action: QuotaCommand,
+    },
+
+    /// Read or edit mdrv-oc's own TOML configuration.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
     },
 
     /// Print the carapace completion spec for this binary.
@@ -416,6 +431,124 @@ pub enum PromptCommand {
     },
 }
 
+/// When `--color` should paint. `auto` follows the terminal and $NO_COLOR.
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum QuotaCommand {
+    /// Ask the selected providers now, store the readings, render them.
+    ///
+    /// Exit code: 0 ok, 3 warn (at warn_pct), 4 stop (at stop_pct),
+    /// 5 unknown — so scripts and status bars can branch without parsing.
+    Check {
+        /// Providers by id, alias or unique id prefix; default: all.
+        providers: Vec<String>,
+
+        /// Which template to render, by name: line, detail, warn or stop.
+        #[arg(long, value_name = "NAME", default_value = "line")]
+        format: String,
+
+        /// Render this template text instead ({label} {pct} {bar} …).
+        #[arg(long, value_name = "TEMPLATE", conflicts_with = "format")]
+        template: Option<String>,
+
+        /// When to colour the output: auto, always or never.
+        #[arg(long, value_name = "WHEN", default_value = "auto")]
+        color: ColorChoice,
+    },
+
+    /// Show the last stored readings; refresh what is older than --max-age
+    /// (default: the provider's refresh interval) unless --offline.
+    ///
+    /// Exit code as with `quota check`.
+    Status {
+        /// Providers by id, alias or unique id prefix; default: all.
+        providers: Vec<String>,
+
+        /// Never ask a provider, even when a stored reading is old.
+        #[arg(long)]
+        offline: bool,
+
+        /// Refresh readings older than this many seconds.
+        #[arg(long, value_name = "SECS")]
+        max_age: Option<u64>,
+
+        /// Which template to render, by name: line, detail, warn or stop.
+        #[arg(long, value_name = "NAME", default_value = "line")]
+        format: String,
+
+        /// Render this template text instead ({label} {pct} {bar} …).
+        #[arg(long, value_name = "TEMPLATE", conflicts_with = "format")]
+        template: Option<String>,
+
+        /// When to colour the output: auto, always or never.
+        #[arg(long, value_name = "WHEN", default_value = "auto")]
+        color: ColorChoice,
+    },
+
+    /// List the quota sources in effect: built-ins, spec files, commands.
+    List,
+
+    /// Try a spec: interpret a recorded response (--fixture) or fetch for
+    /// real. Prints the snapshot; exit code as with `quota check`.
+    Test {
+        /// Path to a provider spec (a .toml file).
+        #[arg(long, value_name = "FILE")]
+        spec: PathBuf,
+
+        /// Interpret this recorded response body instead of fetching.
+        #[arg(long, value_name = "FILE")]
+        fixture: Option<PathBuf>,
+
+        /// HTTP status to report for --fixture.
+        #[arg(
+            long,
+            value_name = "STATUS",
+            default_value_t = 200,
+            requires = "fixture"
+        )]
+        http_status: u16,
+
+        /// When to colour the output: auto, always or never.
+        #[arg(long, value_name = "WHEN", default_value = "auto")]
+        color: ColorChoice,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCommand {
+    /// Print the config file path (it may not exist yet).
+    Path,
+
+    /// Print one value by dotted key; exit 1 when unset.
+    Get {
+        /// Dotted key such as `quota.providers.zaleris.warn_pct`.
+        key: String,
+    },
+
+    /// Set one value by dotted key; VALUE is parsed as a TOML value, so
+    /// numbers stay numbers and `["bun", "run", "kiro.ts"]` is an array.
+    Set {
+        /// Dotted key such as `quota.interval_secs`.
+        key: String,
+
+        /// The new value, as TOML.
+        value: String,
+    },
+
+    /// Remove one key (no-op when it is already absent).
+    Unset {
+        /// Dotted key such as `quota.providers.kiro.enabled`.
+        key: String,
+    },
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
@@ -593,10 +726,90 @@ pub fn run(cli: Cli) -> Result<()> {
             // Baked at compile time so the spec always matches this binary.
             print!("{}", include_str!("../specs/mdrv-oc.yaml"));
         }
+        Command::Quota { action } => match action {
+            QuotaCommand::Check {
+                providers,
+                format,
+                template,
+                color,
+            } => {
+                let code = cmd_quota_check(
+                    &providers,
+                    &format,
+                    template.as_deref(),
+                    colour_on(color),
+                    output,
+                )?;
+                exit_with(code);
+            }
+            QuotaCommand::Status {
+                providers,
+                offline,
+                max_age,
+                format,
+                template,
+                color,
+            } => {
+                let code = cmd_quota_status(
+                    &providers,
+                    offline,
+                    max_age,
+                    &format,
+                    template.as_deref(),
+                    colour_on(color),
+                    output,
+                )?;
+                exit_with(code);
+            }
+            QuotaCommand::List => cmd_quota_list(output)?,
+            QuotaCommand::Test {
+                spec,
+                fixture,
+                http_status,
+                color,
+            } => {
+                let code = cmd_quota_test(
+                    &spec,
+                    fixture.as_deref(),
+                    http_status,
+                    colour_on(color),
+                    output,
+                )?;
+                exit_with(code);
+            }
+        },
+        Command::Config { action } => match action {
+            ConfigCommand::Path => cmd_config_path()?,
+            ConfigCommand::Get { key } => cmd_config_get(&key, output)?,
+            ConfigCommand::Set { key, value } => cmd_config_set(&key, &value)?,
+            ConfigCommand::Unset { key } => cmd_config_unset(&key)?,
+        },
         Command::Complete { what } => cmd_complete(cli.db.as_deref(), &what)?,
         Command::Daemon { once } => cmd_daemon(once)?,
     }
     Ok(())
+}
+
+/// Resolve `--color` against the environment.
+fn colour_on(choice: ColorChoice) -> bool {
+    match choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => {
+            std::env::var_os("NO_COLOR").is_none()
+                && std::env::var("TERM").is_ok_and(|term| term != "dumb")
+                && std::io::IsTerminal::is_terminal(&std::io::stdout())
+        }
+    }
+}
+
+/// Quota commands exit with the worst level's code (3 warn, 4 stop, 5
+/// unknown) so scripts and status bars can branch without parsing text.
+fn exit_with(code: i32) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(code);
 }
 
 /// `mdrv-oc` with no arguments prints the long help and exits 2, so shell
@@ -617,7 +830,86 @@ fn cmd_bare() -> Result<()> {
 /// it stays fast (single SQLite query) and fails *silently* (a missing DB
 /// completes to nothing rather than surfacing a red error candidate).
 fn cmd_complete(override_path: Option<&std::path::Path>, what: &str) -> Result<()> {
-    if !matches!(what, "sessions" | "projects" | "prompts") {
+    if !matches!(
+        what,
+        "sessions" | "projects" | "prompts" | "providers" | "configkeys"
+    ) {
+        return Ok(());
+    }
+    if what == "providers" {
+        // Quota sources come from the config, not the database.
+        let Ok(cfg) = oc::config::Config::load() else {
+            return Ok(());
+        };
+        let Ok(path) = oc::config::config_path() else {
+            return Ok(());
+        };
+        let Ok(sources) = oc::quota::source::load(&cfg, &path) else {
+            return Ok(());
+        };
+        for source in &sources {
+            let kind = match source {
+                oc::quota::source::Source::Spec(_) => "spec",
+                oc::quota::source::Source::Command(_) => "command",
+            };
+            println!(
+                "{}\t{}",
+                source.id(),
+                sanitize_desc(&format!("{} ({kind})", source.label()))
+            );
+        }
+        return Ok(());
+    }
+    if what == "configkeys" {
+        // Editable dotted keys for `config get/set/unset`; per-provider keys
+        // mirror the sources actually in effect.
+        for (key, desc) in [
+            (
+                "quota.interval_secs",
+                "seconds between fetches (default 60)",
+            ),
+            ("quota.warn_pct", "warn threshold in percent (default 97)"),
+            ("quota.stop_pct", "stop threshold in percent (default 99)"),
+            (
+                "quota.spec_dir",
+                "directory for user spec files (default quota.d)",
+            ),
+            ("quota.format.line", "one-line template"),
+            ("quota.format.detail", "multi-line template"),
+            (
+                "quota.format.warn",
+                "template printed at the warn threshold",
+            ),
+            (
+                "quota.format.stop",
+                "template printed at the stop threshold",
+            ),
+        ] {
+            println!("{key}\t{desc}");
+        }
+        let Ok(cfg) = oc::config::Config::load() else {
+            return Ok(());
+        };
+        let Ok(path) = oc::config::config_path() else {
+            return Ok(());
+        };
+        if let Ok(sources) = oc::quota::source::load(&cfg, &path) {
+            for source in &sources {
+                for (leaf, desc) in [
+                    ("enabled", "turn this source off"),
+                    ("interval_secs", "seconds between fetches"),
+                    ("warn_pct", "warn threshold override"),
+                    ("stop_pct", "stop threshold override"),
+                ] {
+                    println!(
+                        "quota.providers.{}.{}\t{} — {desc}",
+                        source.id(),
+                        leaf,
+                        sanitize_desc(source.label())
+                    );
+                }
+            }
+        }
         return Ok(());
     }
     if what == "prompts" {

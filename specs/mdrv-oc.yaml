@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://carapace.sh/schemas/command.json
 name: mdrv-oc
-description: Inspect and manipulate the OpenCode SQLite database
+description: OpenCode database tools, a prompt scheduler and an LLM quota guard
 persistentflags:
   -j, --json: Emit machine-readable JSON instead of human text
   --pretty: Indented, pretty JSON (implies --json)
@@ -140,3 +140,64 @@ commands:
         completion:
           positional:
             - ["$(mdrv-oc __complete projects)"]
+  - name: quota
+    description: Check and report LLM provider quotas (readings are cached in the state dir)
+    commands:
+      - name: check
+        description: Read the selected providers now and store the readings
+        flags:
+          --format=: Output template by name (line, detail, warn, stop)
+          --template=: Render this template instead ({label} {pct} {bar} …)
+          --color=: When to colour the output (auto, always, never)
+        completion:
+          positional:
+            - ["$(mdrv-oc __complete providers)"]
+          flag:
+            color: ["auto", "always", "never"]
+      - name: status
+        description: Show the last stored readings (refreshes stale ones unless --offline)
+        flags:
+          --offline: Never ask the providers; show the store as it is
+          --max-age=: Refresh a reading older than this many seconds
+          --format=: Output template by name (line, detail, warn, stop)
+          --template=: Render this template instead ({label} {pct} {bar} …)
+          --color=: When to colour the output (auto, always, never)
+        completion:
+          positional:
+            - ["$(mdrv-oc __complete providers)"]
+          flag:
+            color: ["auto", "always", "never"]
+      - name: list
+        description: List the quota sources in effect (built-ins, spec files, commands)
+      - name: test
+        description: Try a provider spec against a recorded response, or fetch for real
+        flags:
+          --spec=: Path to a provider spec (.toml)
+          --fixture=: Interpret this recorded response body instead of fetching
+          --http-status=: HTTP status to report for --fixture (default 200)
+          --color=: When to colour the output (auto, always, never)
+        completion:
+          flag:
+            spec: ["$files([.toml])"]
+            fixture: ["$files"]
+            color: ["auto", "always", "never"]
+  - name: config
+    description: Read or edit mdrv-oc's own TOML configuration
+    commands:
+      - name: path
+        description: Print the config file path (it may not exist yet)
+      - name: get
+        description: Print one value by dotted key
+        completion:
+          positionalany:
+            - ["$(mdrv-oc __complete configkeys)"]
+      - name: set
+        description: Set one value by dotted key (VALUE is parsed as TOML)
+        completion:
+          positionalany:
+            - ["$(mdrv-oc __complete configkeys)"]
+      - name: unset
+        description: Remove one key
+        completion:
+          positionalany:
+            - ["$(mdrv-oc __complete configkeys)"]
