@@ -494,9 +494,11 @@ mod tests {
         assert_eq!(reg.1.as_deref(), Some("pw"));
 
         // Missing file → None (not an error).
-        assert!(read_registration_from(&dir.join("nowhere/service.json"))
-            .unwrap()
-            .is_none());
+        assert!(
+            read_registration_from(&dir.join("nowhere/service.json"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

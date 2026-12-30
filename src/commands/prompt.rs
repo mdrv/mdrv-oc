@@ -19,12 +19,12 @@
 // dropped one.
 // ===========================================================================
 
-use crate::commands::util::{prompt_line, Output};
-use anyhow::{bail, Context, Result};
+use crate::commands::util::{Output, prompt_line};
+use anyhow::{Context, Result, bail};
 use mdrv_oc as oc;
-use mdrv_oc::schedule::{self, Job, JobState, ModelRef, Queue};
 use mdrv_oc::config::Config;
 use mdrv_oc::quota::guard;
+use mdrv_oc::schedule::{self, Job, JobState, ModelRef, Queue};
 use mdrv_oc::server::{self, Endpoint, ServerSession};
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
@@ -773,15 +773,16 @@ pub(crate) fn cmd_session_list_server(
         Some(dir) => server::sessions_in(&ep, dir, limit)?,
         None => server::sessions(&ep, limit)?,
     };
-    let payload = serde_json::json!(list
-        .iter()
-        .map(|s| serde_json::json!({
-            "id": s.id,
-            "title": s.title,
-            "directory": s.directory,
-            "updated_ms": s.updated_ms,
-        }))
-        .collect::<Vec<_>>());
+    let payload = serde_json::json!(
+        list.iter()
+            .map(|s| serde_json::json!({
+                "id": s.id,
+                "title": s.title,
+                "directory": s.directory,
+                "updated_ms": s.updated_ms,
+            }))
+            .collect::<Vec<_>>()
+    );
     output.emit(&payload, || {
         if list.is_empty() {
             println!("(no sessions)");
