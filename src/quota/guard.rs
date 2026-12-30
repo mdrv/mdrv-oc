@@ -730,6 +730,7 @@ mod tests {
             &crate::config::Thresholds {
                 warn_pct: 97.0,
                 stop_pct: 99.0,
+                ..Default::default()
             },
             300,
             now_ms(),
@@ -1247,6 +1248,7 @@ mod tests {
             &crate::config::Thresholds {
                 warn_pct: 97.0,
                 stop_pct: 99.0,
+                ..Default::default()
             },
             300,
             now_ms(),

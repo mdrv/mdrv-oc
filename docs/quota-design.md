@@ -614,6 +614,18 @@ comes with in-place config editing. Follow-up options if size matters more:
 drop the `tls12` rustls feature, or drop toml_edit in favour of
 write-only TOML serialization.
 
+11. **Burn rate and ETA** (2026-12-30, after v0.4.0). `Store.history` keeps
+    every good reading of a primary window for 24 hours (cap 2000 per
+    provider); `Store::burn` needs two readings of the *current* cycle at
+    least 5 minutes apart inside the last 30 minutes and reports
+    used-percent per hour, `None` while idle or right after a reset. The
+    merged snapshot carries `burn_pct_per_hour` and `eta_ms`; templates get
+    `{rate}`, `{eta}`, `{burn}`. `[quota] warn_minutes` / `stop_minutes`
+    (per provider too) turn the ETA into a level: fewer minutes left than
+    `stop_minutes` stops, fewer than `warn_minutes` warns, the percent
+    threshold still wins when it is stricter. `source::refresh`
+    re-classifies good readings after the merge so the guard sees it.
+
 ## 7. Where Bun 1.5 and TypeScript 7.1 fit
 
 - Command plugins are plain TypeScript run by `bun` — no compile step, same

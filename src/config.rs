@@ -51,6 +51,13 @@ pub struct QuotaConfig {
     pub warn_pct: f64,
     /// Used percent at which a source reports `stop`.
     pub stop_pct: f64,
+    /// Optional time-based thresholds: warn or stop when fewer than this
+    /// many minutes remain at the current burn rate. Per-provider
+    /// overrides live in `[quota.providers.<id>]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warn_minutes: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_minutes: Option<f64>,
     /// Directory with extra `*.toml` source specs. Default: `quota.d` next
     /// to the config file.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,6 +85,8 @@ impl Default for QuotaConfig {
             interval_secs: DEFAULT_INTERVAL_SECS,
             warn_pct: DEFAULT_WARN_PCT,
             stop_pct: DEFAULT_STOP_PCT,
+            warn_minutes: None,
+            stop_minutes: None,
             spec_dir: None,
             format: Format::default(),
             guard: GuardConfig::default(),
@@ -96,6 +105,8 @@ impl QuotaConfig {
         Thresholds {
             warn_pct: over.and_then(|p| p.warn_pct).unwrap_or(self.warn_pct),
             stop_pct: over.and_then(|p| p.stop_pct).unwrap_or(self.stop_pct),
+            warn_minutes: over.and_then(|p| p.warn_minutes).or(self.warn_minutes),
+            stop_minutes: over.and_then(|p| p.stop_minutes).or(self.stop_minutes),
         }
     }
 
@@ -250,10 +261,15 @@ pub enum Subagents {
     Ignore,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Thresholds {
     pub warn_pct: f64,
     pub stop_pct: f64,
+    /// Warn when fewer than this many minutes remain at the current burn
+    /// rate; off when None.
+    pub warn_minutes: Option<f64>,
+    /// Stop when fewer than this many minutes remain; off when None.
+    pub stop_minutes: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -264,6 +280,9 @@ pub struct ProviderSettings {
     pub interval_secs: Option<u64>,
     pub warn_pct: Option<f64>,
     pub stop_pct: Option<f64>,
+    /// Time-based overrides, see `[quota] warn_minutes` / `stop_minutes`.
+    pub warn_minutes: Option<f64>,
+    pub stop_minutes: Option<f64>,
 }
 
 /// A command plugin: any program that prints one quota snapshot as JSON.
@@ -358,12 +377,19 @@ impl Config {
             return Err(config_error(path, "quota.interval_secs must be at least 1"));
         }
         check_thresholds(path, "quota", q.warn_pct, q.stop_pct)?;
+        check_minutes(path, "quota", q.warn_minutes, q.stop_minutes)?;
         for (id, p) in &q.providers {
             check_thresholds(
                 path,
                 &format!("quota.providers.{id}"),
                 p.warn_pct.unwrap_or(q.warn_pct),
                 p.stop_pct.unwrap_or(q.stop_pct),
+            )?;
+            check_minutes(
+                path,
+                &format!("quota.providers.{id}"),
+                p.warn_minutes.or(q.warn_minutes),
+                p.stop_minutes.or(q.stop_minutes),
             )?;
         }
         for (id, c) in &q.commands {
@@ -421,6 +447,26 @@ fn check_thresholds(path: &Path, section: &str, warn_pct: f64, stop_pct: f64) ->
         return Err(config_error(
             path,
             &format!("{section}: stop_pct must be greater than warn_pct"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_minutes(path: &Path, section: &str, warn: Option<f64>, stop: Option<f64>) -> Result<()> {
+    for (name, value) in [("warn_minutes", warn), ("stop_minutes", stop)] {
+        if value.is_some_and(|m| m <= 0.0) {
+            return Err(config_error(
+                path,
+                &format!("{section}: {name} must be greater than 0"),
+            ));
+        }
+    }
+    if let (Some(w), Some(s)) = (warn, stop)
+        && s >= w
+    {
+        return Err(config_error(
+            path,
+            &format!("{section}: stop_minutes must be less than warn_minutes"),
         ));
     }
     Ok(())
@@ -671,14 +717,16 @@ interval_secs = 300
             cfg.quota.thresholds("zai-coding-plan"),
             Thresholds {
                 warn_pct: 80.0,
-                stop_pct: 98.5
+                stop_pct: 98.5,
+                ..Default::default()
             }
         );
         assert_eq!(
             cfg.quota.thresholds("zaleris"),
             Thresholds {
                 warn_pct: 90.0,
-                stop_pct: 98.5
+                stop_pct: 98.5,
+                ..Default::default()
             }
         );
         assert_eq!(cfg.quota.interval_secs("kiro"), 300);
@@ -841,5 +889,38 @@ interval_secs = 300
         assert!(err.contains("either session or title, not both"), "{err}");
         let err = parse("from = \"zai\"\nmodel = \"a/b\"\ntitle = \"\"").unwrap_err();
         assert!(err.contains("must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn minutes_thresholds_parse_and_are_checked() {
+        let path = Path::new("/nowhere/mdrv-oc/config.toml");
+        let cfg = Config::parse(
+            "[quota]\nwarn_minutes = 20\nstop_minutes = 5\n\n[quota.providers.zaleris]\nstop_minutes = 8\n",
+            path,
+        )
+        .unwrap();
+        let t = cfg.quota.thresholds("zai");
+        assert_eq!((t.warn_minutes, t.stop_minutes), (Some(20.0), Some(5.0)));
+        let t = cfg.quota.thresholds("zaleris");
+        assert_eq!((t.warn_minutes, t.stop_minutes), (Some(20.0), Some(8.0)));
+        for (text, want) in [
+            (
+                "[quota]\nstop_minutes = 0\n",
+                "quota: stop_minutes must be greater than 0",
+            ),
+            (
+                "[quota]\nwarn_minutes = 5\nstop_minutes = 5\n",
+                "quota: stop_minutes must be less than warn_minutes",
+            ),
+            (
+                "[quota]\nstop_minutes = 5\n\n[quota.providers.kodo]\nwarn_minutes = 3\n",
+                "quota.providers.kodo: stop_minutes must be less than warn_minutes",
+            ),
+        ] {
+            assert_eq!(
+                Config::parse(text, path).unwrap_err().to_string(),
+                format!("{}: {want}", path.display())
+            );
+        }
     }
 }

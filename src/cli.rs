@@ -947,6 +947,14 @@ fn cmd_complete(override_path: Option<&std::path::Path>, what: &str) -> Result<(
             ("quota.warn_pct", "warn threshold in percent (default 97)"),
             ("quota.stop_pct", "stop threshold in percent (default 99)"),
             (
+                "quota.warn_minutes",
+                "warn when fewer minutes remain at the current burn rate (off)",
+            ),
+            (
+                "quota.stop_minutes",
+                "stop when fewer minutes remain at the current burn rate (off)",
+            ),
+            (
                 "quota.spec_dir",
                 "directory for user spec files (default quota.d)",
             ),
@@ -976,6 +984,8 @@ fn cmd_complete(override_path: Option<&std::path::Path>, what: &str) -> Result<(
                     ("interval_secs", "seconds between fetches"),
                     ("warn_pct", "warn threshold override"),
                     ("stop_pct", "stop threshold override"),
+                    ("warn_minutes", "warn with fewer minutes left (override)"),
+                    ("stop_minutes", "stop with fewer minutes left (override)"),
                 ] {
                     println!(
                         "quota.providers.{}.{}\t{} — {desc}",

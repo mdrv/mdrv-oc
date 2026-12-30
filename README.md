@@ -338,6 +338,27 @@ mdrv-oc config set quota.providers.zaleris.warn_pct 90
 mdrv-oc config set quota.providers.zaleris.stop_pct 97
 ```
 
+### Burn rate and time left
+
+Every good reading of a provider's primary window is kept for 24 hours
+(`<state>/mdrv-oc/quota.json`). Two readings at least five minutes apart
+give a burn rate (used-percent per hour, over the last 30 minutes of the
+current window cycle) and from it the time until the window is full:
+`burn_pct_per_hour` and `eta_ms` in `quota status --json`, `{rate}`, `{eta}`
+and `{burn}` in templates (`{burn}` is a ready-made line and sits in the
+default `detail`). Nothing is extrapolated while the quota sits still or
+right after a reset.
+
+Percent is not the only way to warn. `warn_minutes` / `stop_minutes` (in
+`[quota]`, per provider in `[quota.providers.<id>]`) warn or stop when fewer
+minutes remain at the current pace, whichever comes first with the percent:
+
+```toml
+[quota]
+warn_minutes = 20
+stop_minutes = 5
+```
+
 ### Quota configuration
 
 One TOML file (`config path` prints where; `config get/set/unset` edit it in

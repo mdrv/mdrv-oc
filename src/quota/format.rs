@@ -22,7 +22,7 @@ use super::snapshot::{Level, QuotaSnapshot};
 pub const DEFAULT_LINE: &str = "{label} {mark}{pct}{reset_in}{stale}{error}";
 
 pub const DEFAULT_DETAIL: &str =
-    "{label} ({provider}) · {status}{plan}\n{windows}{warnings}{ago}{stale}{error}";
+    "{label} ({provider}) · {status}{plan}\n{windows}{burn}{warnings}{ago}{stale}{error}";
 
 pub const DEFAULT_WARN: &str = "⚠ {label} quota is at {pct}{reset_in}: about to run out. Wrap up now — finish the step you are on, write a short handoff note (state, next steps), then stop and wait for the quota to reset instead of starting new work.";
 
@@ -51,6 +51,9 @@ pub const PLACEHOLDERS: &[&str] = &[
     "unit",
     "reset",
     "reset_in",
+    "rate",
+    "eta",
+    "burn",
     "ago",
     "stale",
     "error",
@@ -226,6 +229,23 @@ fn expand(name: &str, s: &QuotaSnapshot, now: i64, colour: bool) -> String {
             })
             .unwrap_or_default(),
         "exhausted" => if s.exhausted { "exhausted" } else { "used up" }.to_owned(),
+        // The burn rate and when the window is full at that pace; all
+        // three are empty until two readings sit five minutes apart.
+        "rate" => s
+            .burn_pct_per_hour
+            .map(|r| format!("{r:.1}%/h"))
+            .unwrap_or_default(),
+        "eta" => s
+            .eta_ms
+            .map(|eta| fmt_until(now + eta, now))
+            .unwrap_or_default(),
+        "burn" => match (s.burn_pct_per_hour, s.eta_ms) {
+            (Some(rate), Some(eta)) => format!(
+                "  burning {rate:.1}%/h · full {}\n",
+                fmt_until(now + eta, now)
+            ),
+            _ => String::new(),
+        },
         "warnings" => s
             .warnings
             .iter()
@@ -452,7 +472,7 @@ mod tests {
         }
         assert_eq!(
             validate("{label} {nope}").unwrap_err(),
-            "unknown placeholder {nope} (known: {label} {provider} {status} {mark} {plan} {pct} {bar} {used} {limit} {unit} {reset} {reset_in} {ago} {stale} {error} {exhausted} {target} {windows} {warnings})"
+            "unknown placeholder {nope} (known: {label} {provider} {status} {mark} {plan} {pct} {bar} {used} {limit} {unit} {reset} {reset_in} {rate} {eta} {burn} {ago} {stale} {error} {exhausted} {target} {windows} {warnings})"
         );
         assert!(
             validate("{open").is_ok(),
@@ -543,5 +563,18 @@ mod tests {
         );
         s.warnings.clear();
         assert_eq!(render("{warnings}", &s, 0, false), "");
+    }
+
+    #[test]
+    fn burn_placeholders_say_nothing_until_there_is_a_rate() {
+        let now = 1_000_000;
+        let mut s = snap(Level::Ok, 50.0, Some(1_704_000_000_000));
+        assert_eq!(render("{rate}|{eta}|{burn}", &s, now, false), "||");
+        s.burn_pct_per_hour = Some(60.0);
+        s.eta_ms = Some(3_000_000);
+        assert_eq!(
+            render("{rate}|{eta}|{burn}", &s, now, false),
+            "60.0%/h|in 50m00s|  burning 60.0%/h · full in 50m00s\n"
+        );
     }
 }

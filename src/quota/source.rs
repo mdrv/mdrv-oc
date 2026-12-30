@@ -443,7 +443,12 @@ pub fn refresh(sources: &[Source], cfg: &Config, use_server: bool) -> Result<Vec
         } in fetched
         {
             store.merge(&snap, interval_secs, now);
-            let merged = store.providers.get(&snap.provider).cloned().unwrap_or(snap);
+            let mut merged = store.providers.get(&snap.provider).cloned().unwrap_or(snap);
+            // The merge computed the burn rate; time-based thresholds
+            // need it, so a good reading is classified once more.
+            if merged.error.is_none() {
+                merged.classify(&cfg.quota.thresholds(&merged.provider), interval_secs, now);
+            }
             out.push(merged);
         }
         Ok(out)
