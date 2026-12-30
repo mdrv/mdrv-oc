@@ -207,14 +207,14 @@ highlighted prompt. See
   switch the target session right before the prompt; otherwise the session
   keeps its current setup (no hardcoded model map).
 - **`--new` creates the session it prompts**: `session prompt --new --dir DIR`
-  schedules (or delivers) the prompt as the *first turn of a new session*
-  created by running `opencode run` in `DIR` — the directory *is* the project,
+  schedules (or delivers) the prompt as the _first turn of a new session_
+  created by running `opencode run` in `DIR` — the directory _is_ the project,
   so no running server is needed at schedule or delivery time. `--title`
   names the session; `--agent`/`--model` are passed through to the run.
   Until delivery the job has no session id, so retargeting it with
   `session prompt edit --session` is refused (retime and rewrite are fine),
   and after delivery `list` shows the created session's id.
-- Quirk: a prompt whose *first word* is literally `list`, `cancel` or `edit`
+- Quirk: a prompt whose _first word_ is literally `list`, `cancel` or `edit`
   parses as a subcommand — pass that text via `--file` instead.
 - `session prompt edit` takes its text from `--text`, `--file`/`-`, and changes
   only what you pass; a past due time is accepted with a warning (it fires on
@@ -265,10 +265,42 @@ mdrv-oc quota test --spec ./myprovider.toml --fixture response.json
 ```
 
 The exit code follows the worst level — `0` ok, `3` warn, `4` stop, `5`
-unknown — so scripts and tab bars can react without parsing output. A guard
-that warns *running agents* before the quota is up (steer at `warn_pct`,
-interrupt at `stop_pct`) is planned on top of these readings; the design
-lives in [docs/quota-design.md](docs/quota-design.md).
+unknown — so scripts and tab bars can react without parsing output.
+
+### The guard
+
+While the daemon runs, it watches the readings on every tick: sources older
+than their interval are refreshed, and running sessions (the server's active
+set) are mapped to their provider through the server's canonical provider
+ids. A session whose provider reaches `warn_pct` is warned once per window
+with a steered synthetic message ("wrap up now — finish the step you are on,
+write a short handoff note, then stop and wait for the reset"); at
+`stop_pct` it is interrupted on top. Sessions whose provider has no source
+are never touched, and idle sessions are never started.
+
+Subagents (sessions with a parent) cannot re-plan their work, so by default
+they get the warning but are never interrupted. Scheduled prompts aimed at a
+provider at stop are **held** instead of delivered — no retry burned, the
+reason shows in `session prompt list` (`held: Zaleris quota is exhausted —
+held until it resets`), and the job flows normally once the provider
+recovers. Each warn/interrupt is deduped in `<state>/mdrv-oc/guard.json`
+(one entry per session, provider and window), so a new window cycle warns
+again.
+
+```sh
+mdrv-oc config set quota.guard.enabled false          # turn the guard off
+mdrv-oc config set quota.guard.subagents interrupt    # warn | interrupt | ignore
+mdrv-oc config set quota.guard.hold_scheduled false   # deliver into a dead quota anyway
+```
+
+The warn/stop texts come from the `[quota.format]` templates and are
+per-provider overridable together with the thresholds — warn at 90 %,
+interrupt at 97 % for one provider only:
+
+```sh
+mdrv-oc config set quota.providers.zaleris.warn_pct 90
+mdrv-oc config set quota.providers.zaleris.stop_pct 97
+```
 
 ### Quota configuration
 
@@ -285,17 +317,17 @@ mdrv-oc config set quota.commands.kiro.command '["bun", "run", "~/x/kiro.ts"]'
 
 ```toml
 [quota]
-warn_pct = 97        # warn threshold, percent used (default 97)
-stop_pct = 99        # stop threshold, percent used (default 99)
-interval_secs = 60   # minimum seconds between fetches
+warn_pct = 97 # warn threshold, percent used (default 97)
+stop_pct = 99 # stop threshold, percent used (default 99)
+interval_secs = 60 # minimum seconds between fetches
 
 [quota.providers.zaleris]
-warn_pct = 90        # per-provider overrides, e.g. warn at 90 …
-stop_pct = 97        # …and stop at 97
+warn_pct = 90 # per-provider overrides, e.g. warn at 90 …
+stop_pct = 97 # …and stop at 97
 interval_secs = 300
 
-[quota.commands.kiro]  # a command plugin: prints one snapshot as JSON
-command = ["bun", "run", "~/x/kiro.ts"]  # bun ≥ 1.5 runs TS directly
+[quota.commands.kiro] # a command plugin: prints one snapshot as JSON
+command = ["bun", "run", "~/x/kiro.ts"] # bun ≥ 1.5 runs TS directly
 label = "Kiro"
 ```
 

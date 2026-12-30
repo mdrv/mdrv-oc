@@ -388,6 +388,45 @@ fn read_all<R: Read>(mut reader: R) -> Vec<u8> {
     buf
 }
 
+/// Refresh only the sources whose stored reading is older than their
+/// interval — or that errored more than one interval ago — then return the
+/// stored snapshot of *every* source (never-refreshed ones as empty
+/// `Unknown` snapshots). The guard calls this each tick so an erroring
+/// source retries at its own cadence instead of hammering every 20 s.
+pub fn refresh_stale(
+    sources: &[Source],
+    cfg: &Config,
+    use_server: bool,
+) -> Result<Vec<QuotaSnapshot>> {
+    let store = Store::load()?;
+    let now = now_ms();
+    let due: Vec<Source> = sources
+        .iter()
+        .filter(|s| {
+            let interval = cfg.quota.interval_secs(s.id()).max(1) as i64 * 1000;
+            let snap = store.providers.get(s.id());
+            let last = snap
+                .and_then(|q| q.fetched_at_ms)
+                .unwrap_or(0)
+                .max(snap.and_then(|q| q.error_at_ms).unwrap_or(0));
+            now - last >= interval
+        })
+        .cloned()
+        .collect();
+    refresh(&due, cfg, use_server)?;
+    let store = Store::load()?;
+    Ok(sources
+        .iter()
+        .map(|s| {
+            store
+                .providers
+                .get(s.id())
+                .cloned()
+                .unwrap_or_else(|| QuotaSnapshot::empty(s.id(), s.label()))
+        })
+        .collect())
+}
+
 /// Read every source, then merge into the store under its lock. Returns
 /// the snapshots as stored (so a failed read still carries the last good
 /// numbers).

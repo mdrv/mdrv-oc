@@ -23,6 +23,7 @@
 // ===========================================================================
 
 use crate::error::{Error, Result};
+use crate::schedule::ModelRef;
 use std::path::PathBuf;
 
 /// Where to send requests: a base URL plus the Basic-auth password (the
@@ -60,6 +61,11 @@ pub struct ServerSession {
     pub directory: Option<String>,
     /// Session last-update time in epoch milliseconds (0 when absent).
     pub updated_ms: i64,
+    /// The session's current model, if the row carries one. The quota guard
+    /// matches this against provider ids to know whom to warn.
+    pub model: Option<ModelRef>,
+    /// Set when this session is a subagent run (its parent's id).
+    pub parent_id: Option<String>,
 }
 
 /// Resolve where to talk to OpenCode: explicit `--url`, then
@@ -201,11 +207,26 @@ pub fn sessions(ep: &Endpoint, limit: u32) -> Result<Vec<ServerSession>> {
                 .or_else(|| s.pointer("/time/created"))
                 .and_then(|t| t.as_i64())
                 .unwrap_or(0);
+            let model = (|| {
+                Some(ModelRef {
+                    provider: s.pointer("/model/providerID")?.as_str()?.to_owned(),
+                    id: s
+                        .pointer("/model/id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                })
+            })();
             Some(ServerSession {
                 id,
                 title,
                 directory,
                 updated_ms,
+                model,
+                parent_id: s
+                    .get("parentID")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
             })
         })
         .collect())
@@ -270,11 +291,58 @@ pub fn prompt(ep: &Endpoint, session_id: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// `GET /api/session/active` — ids of the sessions that are running right
+/// now. Sessions missing from the result are idle.
+pub fn active_session_ids(ep: &Endpoint) -> Result<Vec<String>> {
+    let v = request_json(ep, "GET", "/api/session/active", None, None)?;
+    let map = v
+        .get("data")
+        .and_then(|d| d.as_object())
+        .or_else(|| v.as_object())
+        .ok_or_else(|| Error::InvalidInput {
+            msg: "opencode server returned an unrecognized active-session map".into(),
+        })?;
+    Ok(map.keys().cloned().collect())
+}
+
+/// `POST /api/session/:id/synthetic` with `delivery: "steer"` — a message
+/// the model reads as user input that the user did not type. On a *running*
+/// session it is steered into the current turn; callers must only send it to
+/// active sessions, because a synthetic message starts an idle one.
+pub fn synthetic(ep: &Endpoint, session_id: &str, text: &str) -> Result<()> {
+    request_json(
+        ep,
+        "POST",
+        &format!("/api/session/{session_id}/synthetic"),
+        Some(&serde_json::json!({ "text": text, "delivery": "steer" })),
+        None,
+    )?;
+    Ok(())
+}
+
+/// `POST /api/session/:id/interrupt` — stop the session's current turn.
+/// Answer `{ "interrupted": false }` (nothing was running) is fine.
+pub fn interrupt(ep: &Endpoint, session_id: &str) -> Result<()> {
+    request_json(
+        ep,
+        "POST",
+        &format!("/api/session/{session_id}/interrupt"),
+        None,
+        None,
+    )?;
+    Ok(())
+}
+
 /// `GET /api/…` on the default server, resolved the way the session commands
 /// do. Returns the envelope's `data` member when there is one, else the body.
 pub(crate) fn get_data(path: &str) -> Result<serde_json::Value> {
-    let ep = resolve_endpoint(None)?;
-    let value = request_json(&ep, "GET", path, None, None)?;
+    get_data_on(&resolve_endpoint(None)?, path)
+}
+
+/// The same against an explicit endpoint — the guard talks to the endpoint
+/// it resolved, which in tests is a mock server.
+pub(crate) fn get_data_on(ep: &Endpoint, path: &str) -> Result<serde_json::Value> {
+    let value = request_json(ep, "GET", path, None, None)?;
     Ok(value.get("data").cloned().unwrap_or(value))
 }
 

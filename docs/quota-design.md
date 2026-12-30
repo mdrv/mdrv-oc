@@ -431,20 +431,24 @@ it has a default, so the file is optional:
 ```toml
 [quota]
 interval_secs = 60 # default minimum seconds between fetches
-warn_pct = 97      # warn threshold, percent used
-stop_pct = 99      # stop (interrupt) threshold, percent used
+warn_pct = 97 # warn threshold, percent used
+stop_pct = 99 # stop (interrupt) threshold, percent used
 
 [quota.format] # text design — see §6.6; omitted names fall back to the built-ins
 line = "{label} {mark}{pct}{reset_in}{stale}{error}"
 
 [quota.providers.zai-coding-plan] # per-provider overrides
-warn_pct = 90       # e.g. warn earlier on this one
-stop_pct = 97       # and interrupt earlier too
+warn_pct = 90 # e.g. warn earlier on this one
+stop_pct = 97 # and interrupt earlier too
 interval_secs = 120
-enabled = false     # turn a source off without deleting it
+enabled = false # turn a source off without deleting it
 
 [quota.commands.kiro] # command plugin: prints one snapshot as JSON on stdout
-command = ["bun", "run", "~/quota-plugins/kiro.ts"] # bun ≥ 1.5 directly, no compile step
+command = [
+	"bun",
+	"run",
+	"~/quota-plugins/kiro.ts",
+] # bun ≥ 1.5 directly, no compile step
 label = "Kiro"
 interval_secs = 300
 ```
@@ -487,31 +491,47 @@ strips colour; otherwise colour follows `{level}` and is emitted only on a
 TTY. No conditionals in v1 — `{status}`/`{stale}`/`{error}` cover the real
 cases.
 
-### 6.7 Quota guard
+### 6.7 Quota guard _(shipped 2026-12-30)_
 
-Runs on every daemon tick (20 s) when `quota.guard.enabled`; `quota watch`
-runs the same loop alone.
+Runs on every daemon tick (20 s) when `quota.guard.enabled` (default on);
+`quota watch` was dropped — the guard in the daemon supersedes it.
 
-1. Refresh sources whose snapshot is older than `interval_secs`.
-2. `level`: `stop` when any window ≥ `stop_pct` (99) or an `exhausted` rule
-   matched; else `warn` when ≥ `warn_pct` (97); else `ok`.
-3. On `warn`/`stop`: `GET /api/session/active` → for each session
-   `model.providerID` → spec (id, alias, then server `canonical`). Sessions
-   on providers without a source are ignored.
-4. `warn` → `POST /synthetic {text: warn, delivery: "steer"}` once per
-   **session per window** (key = session id + `resets_at_ms`); re-arms when
-   the window resets. `subagents` decides what happens to sessions with a
-   `parentID`.
-5. `stop` → `POST /interrupt` immediately (no grace period — the provider
-   refuses at 100 % anyway), then queue the `stop` text with
-   `delivery: "queue", resume: false` so the next run starts with the
-   explanation. `hold_scheduled` keeps scheduled prompt jobs for that
-   provider `pending` instead of burning a retry against a dead quota.
-6. Log line per action on the daemon's stderr; optional `notify_command`
-   template for a desktop notification.
+1. Refresh sources whose snapshot is older than their interval
+   (`refresh_stale`: `now - max(fetched_at_ms, error_at_ms) >= interval`,
+   so an erroring source retries at its own cadence, not every tick).
+2. The stored snapshot's `level` is used as-is: `stop` when the primary
+   window ≥ `stop_pct` or an `exhausted` rule matched; `warn` when ≥
+   `warn_pct`; stale readings do not act.
+3. `GET /api/session/active` → for every listed session `model.providerID`
+   → the server's `canonical` id (unknown provider → itself) → the snapshot
+   with that provider id. Sessions whose provider has no snapshot are
+   ignored; idle sessions are never touched (a synthetic would start them).
+4. `warn` (and, for subagents, `stop`) → `POST /api/session/{id}/synthetic`
+   with the rendered `[quota.format] warn` text and `delivery: "steer"`,
+   once per session + provider + window (`resets_at_ms` is part of the
+   key), so a fresh window cycle warns again. A `warn` entry may be
+   upgraded to a `stop` on the same window.
+5. `stop` on a non-subagent → the stop text (steer) **and** `POST
+   /api/session/{id}/interrupt`. (The planned two-step — queue an
+   explanation for the next run — was dropped: one steered stop message
+   reads the same way.)
+6. `subagents` policy: `warn` (default — subagents get the warn text even
+   at stop, never interrupted), `interrupt`, `ignore`.
+7. Failed sends are not deduped — retried on the next tick. Dedupe state
+   lives in `<state>/mdrv-oc/guard.json`, pruned after 7 days.
+8. `hold_scheduled` (default on): a due job whose target provider is at
+   stop (its `--model` override, else the target session's current model)
+   is held — not claimed, no attempt counted — with `held_ms`/`held_reason`
+   on the job, shown as `held: …` in `session prompt list`; the hold is
+   re-announced only when the reason changes.
 
-Daemon change: `tick_once` currently returns as soon as no job is due — the
-guard runs before that early return.
+One manual end-to-end run confirmed the hold: a `--new` job with a zaleris
+model override stayed pending with the reason while the planted stop was
+fresh, and the daemon announced `⏸ holding sch_… (Zaleris quota is
+exhausted — held until it resets)`. (Two earlier smoke runs actually
+delivered — once on a stale binary, once because the planted stop expired
+after its 60 s interval and the guard correctly refreshed the real 0.1 %
+reading.)
 
 ### 6.8 CLI
 
@@ -556,7 +576,7 @@ lock (`winnow`, `toml_parser`, `toml_writer`, `toml_datetime`, `indexmap`,
 
 Binary size (release, `x86_64-unknown-linux-gnu`, stripped): after the deps
 update 7 166 968 B → with Phase 1 **9 070 712 B** (+1.9 MB). The bulk is not
-the quota code itself: the TLS stack is now actually *linked* (before, every
+the quota code itself: the TLS stack is now actually _linked_ (before, every
 request went to plain-HTTP localhost, so the linker GC'd the unused crypto),
 and the toml_edit stack (`winnow`, `toml_parser`, `toml_writer`, `indexmap`)
 comes with in-place config editing. Follow-up options if size matters more:
@@ -582,7 +602,7 @@ write-only TOML serialization.
 
 ## 9. Delivery plan
 
-1. **Config + core + CLI** *(done 2026-12-30)* — `config.toml` (`toml_edit`),
+1. **Config + core + CLI** _(done 2026-12-30)_ — `config.toml` (`toml_edit`),
    model, spec engine, credentials, store, templates, `config` and
    `quota check/status/list/test`, built-ins zai + zaleris (both with the
    live responses above as fixtures) and openkodo (documented shape).
@@ -591,11 +611,16 @@ write-only TOML serialization.
    from this document: thresholds under `[quota]`/`[quota.providers.<id>]`,
    plugins under `[quota.commands.<id>]`, no `quota watch`. Not yet:
    copilot/kimi/neuralwatt ports from `oc-quota` (Phase 3 plugin material).
-2. **Guard** — daemon integration, session mapping, steer (warn ≥ `warn_pct`)
-   and interrupt (≥ `stop_pct`, default 99), dedupe per session and window,
-   scheduled-job hold; tests against a `std::net::TcpListener` mock of the
-   OpenCode API. One manual end-to-end run on a throwaway session to confirm
-   a steered synthetic message is read mid-turn.
+2. **Guard** _(done 2026-12-30)_ — daemon integration (Phase 0 of
+   `tick_once`, before the job claim), session mapping via the server's
+   canonical ids, steered warn at `warn_pct`, steer + interrupt at
+   `stop_pct`, dedupe per session/provider/window in `guard.json`,
+   scheduled-job hold (`held_ms`/`held_reason`, no attempt burned).
+   `subagents` policy `warn|interrupt|ignore`, `hold_scheduled`,
+   `enabled`. 9 tests against the `TcpListener` mock; one manual
+   end-to-end hold verified (see 6.7). Deviations: no queued stop text
+   (one steered stop message instead), no `notify_command`, no `quota
+   watch`.
 3. **Plugins + polish** — command runner + contract docs, kiro/ollama
    plugins, `console.nu` footer, completion spec, README, version bump.
    Optional afterwards: burn-rate / ETA windows from Zaleris `/v1/usage`

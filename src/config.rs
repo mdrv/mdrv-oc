@@ -57,6 +57,9 @@ pub struct QuotaConfig {
     pub spec_dir: Option<PathBuf>,
     /// Text templates, by name.
     pub format: Format,
+    /// The guard: warn running agents before the quota is up, interrupt at
+    /// stop, hold scheduled prompts aimed at an exhausted provider.
+    pub guard: GuardConfig,
     /// Per-source settings, keyed by source id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderSettings>,
@@ -73,6 +76,7 @@ impl Default for QuotaConfig {
             stop_pct: DEFAULT_STOP_PCT,
             spec_dir: None,
             format: Format::default(),
+            guard: GuardConfig::default(),
             providers: BTreeMap::new(),
             commands: BTreeMap::new(),
         }
@@ -109,7 +113,45 @@ impl QuotaConfig {
     }
 }
 
-/// The two percentages a snapshot's `level` is computed from.
+/// `[quota.guard]` — the daemon watches the readings and acts on running
+/// sessions: warn at `warn_pct` (steered synthetic message), interrupt at
+/// `stop_pct`, and hold scheduled prompts aimed at an exhausted provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuardConfig {
+    /// Run the guard on every daemon tick. Default on.
+    pub enabled: bool,
+    /// How subagent sessions (rows with a `parentID`) are treated.
+    pub subagents: Subagents,
+    /// Keep scheduled prompts pending while their target provider is at
+    /// stop, instead of delivering into an agent that cannot work.
+    pub hold_scheduled: bool,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            subagents: Subagents::default(),
+            hold_scheduled: true,
+        }
+    }
+}
+
+/// `[quota.guard] subagents` — subagent sessions cannot re-plan their work,
+/// so by default they get warnings but are never interrupted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Subagents {
+    /// Warnings reach subagents; interrupts do not.
+    #[default]
+    Warn,
+    /// Full treatment: warnings and interrupts.
+    Interrupt,
+    /// Subagents are not touched at all.
+    Ignore,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Thresholds {
     pub warn_pct: f64,

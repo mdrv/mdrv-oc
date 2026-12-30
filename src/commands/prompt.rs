@@ -23,6 +23,8 @@ use crate::commands::util::{prompt_line, Output};
 use anyhow::{bail, Context, Result};
 use mdrv_oc as oc;
 use mdrv_oc::schedule::{self, Job, JobState, ModelRef, Queue};
+use mdrv_oc::config::Config;
+use mdrv_oc::quota::guard;
 use mdrv_oc::server::{self, Endpoint, ServerSession};
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
@@ -269,6 +271,8 @@ fn schedule_job(
         attempts: 0,
         last_attempt_ms: None,
         last_error: None,
+        held_ms: None,
+        held_reason: None,
         done_ms: None,
     };
 
@@ -430,6 +434,8 @@ fn schedule_new_job(
         attempts: 0,
         last_attempt_ms: None,
         last_error: None,
+        held_ms: None,
+        held_reason: None,
         done_ms: None,
     };
 
@@ -480,6 +486,7 @@ pub(crate) fn cmd_prompt_list(output: Output) -> Result<()> {
             "attempts": j.attempts,
             "state": j.state,
             "last_error": j.last_error,
+            "held": j.held_reason,
         })).collect::<Vec<_>>(),
         "recent": finished.iter().rev().take(20).map(|j| serde_json::json!({
             "id": j.id,
@@ -499,16 +506,18 @@ pub(crate) fn cmd_prompt_list(output: Output) -> Result<()> {
         if !pending.is_empty() {
             println!("pending:");
             for j in pending {
-                let retry = if j.attempts > 0 {
-                    format!(
+                let mut note = String::new();
+                if j.attempts > 0 {
+                    note.push_str(&format!(
                         ", attempt {}/{}: {}",
                         j.attempts + 1,
                         schedule::MAX_ATTEMPTS,
                         j.last_error.as_deref().unwrap_or("waiting to retry")
-                    )
-                } else {
-                    String::new()
-                };
+                    ));
+                }
+                if let Some(reason) = &j.held_reason {
+                    note.push_str(&format!(", held: {reason}"));
+                }
                 println!(
                     "  {}  {}  {} [{}]\n        {}{}",
                     j.id,
@@ -516,7 +525,7 @@ pub(crate) fn cmd_prompt_list(output: Output) -> Result<()> {
                     job_label(j),
                     job_target(j),
                     first_line(&j.text, 90),
-                    retry,
+                    note,
                 );
             }
         }
@@ -836,16 +845,42 @@ pub(crate) fn cmd_daemon(once: bool) -> Result<()> {
 fn tick_once() -> Result<()> {
     let now = schedule::now_ms();
 
-    // Phase 1: claim due jobs under the lock.
+    // Phase 0: the quota guard — refresh readings and warn/interrupt the
+    // running sessions they apply to. Its report also says which providers
+    // are at stop, for holding scheduled prompts below.
+    let report = guard::tick();
+    let holds = if Config::load()
+        .map(|c| c.quota.guard.hold_scheduled)
+        .unwrap_or(true)
+    {
+        report.stopped
+    } else {
+        Vec::new()
+    };
+
+    // Phase 1: claim due jobs under the lock. A job aimed at a provider at
+    // stop is held instead: not claimed, no attempt counted, shown as
+    // `held` in `session prompt list`.
     let claimed: Vec<Job> = Queue::with_locked(|q| {
         let mut claimed = Vec::new();
         for job in q.jobs.iter_mut() {
-            if job.due_for_delivery(now) {
-                job.state = JobState::Delivering;
-                job.attempts += 1;
-                job.last_attempt_ms = Some(now);
-                claimed.push(job.clone());
+            if !job.due_for_delivery(now) {
+                continue;
             }
+            if let Some(reason) = hold_reason(job, &holds, &report.session_providers) {
+                if job.held_reason.as_deref() != Some(reason.as_str()) {
+                    eprintln!("⏸ holding {} ({reason})", job.id);
+                }
+                job.held_ms = Some(now);
+                job.held_reason = Some(reason);
+                continue;
+            }
+            job.held_ms = None;
+            job.held_reason = None;
+            job.state = JobState::Delivering;
+            job.attempts += 1;
+            job.last_attempt_ms = Some(now);
+            claimed.push(job.clone());
         }
         Ok(claimed)
     })?;
@@ -919,6 +954,25 @@ fn tick_once() -> Result<()> {
         Ok(())
     })?;
     Ok(())
+}
+
+/// Why this due job must wait: its target provider is at stop. The provider
+/// is the job's explicit `--model` override, else the target session's
+/// current model provider (from the guard's session scan).
+fn hold_reason(
+    job: &Job,
+    stopped: &[(String, String)],
+    session_providers: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let provider = job
+        .model
+        .as_ref()
+        .map(|m| m.provider.clone())
+        .or_else(|| session_providers.get(&job.session_id).cloned())?;
+    stopped
+        .iter()
+        .find(|(p, _)| *p == provider)
+        .map(|(_, label)| format!("{label} quota is exhausted — held until it resets"))
 }
 
 /// Deliver one job: optional agent/model switch, then the prompt POST.

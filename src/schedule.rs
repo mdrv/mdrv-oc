@@ -95,6 +95,13 @@ pub struct Job {
     pub last_attempt_ms: Option<i64>,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// When the quota guard started holding this job back because its
+    /// target provider is at stop (epoch ms). `None` while it flows.
+    #[serde(default)]
+    pub held_ms: Option<i64>,
+    /// Why the job is held, verbatim for display.
+    #[serde(default)]
+    pub held_reason: Option<String>,
     /// When the job reached a terminal state (epoch ms).
     #[serde(default)]
     pub done_ms: Option<i64>,
@@ -854,6 +861,8 @@ mod tests {
             attempts,
             last_attempt_ms: last,
             last_error: None,
+            held_ms: None,
+            held_reason: None,
             done_ms: None,
         }
     }

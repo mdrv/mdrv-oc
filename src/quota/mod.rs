@@ -14,6 +14,7 @@
 // ===========================================================================
 
 pub mod credential;
+pub mod guard;
 pub mod format;
 pub mod path;
 pub mod snapshot;
