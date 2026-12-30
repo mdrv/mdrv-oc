@@ -183,8 +183,9 @@ mdrv-oc session list --server         # sessions from the server, not the DB
 A terminal console for the same queue lives in `nu/console.nu` — a Nushell
 TUI script (Nushell 0.117+), not part of the binary: `nu nu/console.nu` gives
 you the pending/recent table with `d` cancel, `f` fire now, `e` edit in
-`$EDITOR`, `+`/`-` schedule nudges, `/` filter, and a live preview of the
-highlighted prompt. See
+`$EDITOR`, `+`/`-` schedule nudges, `/` filter, a live preview of the
+highlighted prompt, and a quota footer (`quota status --offline --format
+line`, refreshed on the daemon's side). See
 [docs/nushell-console.md](docs/nushell-console.md).
 
 - **Server discovery needs no config:** mdrv-oc reads the running service's

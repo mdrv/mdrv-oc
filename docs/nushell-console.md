@@ -57,6 +57,16 @@ console stays open.
   1e6; `date to-timezone local` keeps the console honest across zones) and
   pass `--at`, which is minute-precision.
 - **Filtering** is `tui search --bind /`, scoped to the whole canvas.
+- **The quota footer** is the bottom row of the layout: a static label whose
+  text is `quota-line`, i.e. `mdrv-oc quota status --offline --format line`
+  joined onto one line (`GLM 73.0% · resets in 1h57m · Zaleris 0.1% …`). It
+  reads the store the daemon already refreshes, so the console does no
+  network work of its own; an exit code that is not 0/3/4/5 degrades to
+  `quota: unavailable, rc N`, and a missing binary shows
+  `quota: mdrv-oc not on PATH`. Two Nushell gotchas are baked into the
+  comment there: `(exit …)` inside a `$"…"` string would quit the shell
+  (it parses as the builtin `exit` command), and interpolation parens may
+  only hold expressions — keep words like `rc` outside them.
 - Creating prompts stays with the CLI (`session prompt … --at/--in`); the
   console is for watching and adjusting the queue.
 

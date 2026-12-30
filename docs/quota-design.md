@@ -550,8 +550,11 @@ the daemon supersedes it); `--refresh` folded into `status`'s staleness rule.
 `check`/`status` take PROVIDERs by id, alias or unique prefix; completion via
 `__complete providers`, editable keys via `__complete configkeys`.
 
-`console.nu` gets the `line` template in its footer; `specs/mdrv-oc.yaml`
-gains the `quota` and `config` subtrees.
+`console.nu` got the `line` template in its footer (2026-12-30: a bottom
+label fed by `quota status --offline --format line`, degraded to
+`quota: unavailable, rc N` when the CLI fails — note the Nushell
+`(exit …)`-quits-the-shell trap recorded in docs/nushell-console.md).
+`specs/mdrv-oc.yaml` gained the `quota` and `config` subtrees.
 
 ### 6.9 Code layout
 

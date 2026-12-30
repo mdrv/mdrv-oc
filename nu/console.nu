@@ -91,12 +91,35 @@ export def edit-text [state] {
     rows
 }
 
+# One status line of quota readings for the footer pane, e.g.
+# `GLM 73.0% · Zaleris 0.1% · Kodo ✖ no credential …`. Read offline (the
+# daemon refreshes the store on its own ticks); the line carries `· stale`
+# itself once a reading ages past twice its interval. Failure of the CLI
+# itself degrades to a short note instead of breaking the console.
+export def quota-line [] {
+    let out = (try {
+        ^mdrv-oc quota status --offline --format line | complete
+    } catch { {exit_code: -1, stdout: ""} })
+    let text = ($out.stdout | lines | str join " · " | str trim)
+    if ($text | is-empty) {
+        if ($out.exit_code == -1) { "quota: mdrv-oc not on PATH" } else {
+            # `exit` is a Nushell command, so an `(exit …)` placeholder inside
+            # a $"…" string would *quit the shell* — keep the word outside the
+            # parens; they may only hold an expression.
+            $"quota: unavailable, rc ($out.exit_code)"
+        }
+    } else { $text }
+}
+
 # The widget tree, without `tui run`, so `tui debug` can drive it headless.
 export def build [] {
     rows
-    | tui split --sizes [65 1fr] [
-        (tui table --id queue --columns [due id prompt])
-        (tui preview {|row| $row.text })
+    | tui split --vertical --sizes [1fr 1] [
+        (tui split --sizes [65 1fr] [
+            (tui table --id queue --columns [due id prompt])
+            (tui preview {|row| $row.text })
+          ])
+        (tui label --id quota (quota-line))
       ]
     | tui search --bind /
     | tui bind d {|state| cancel $state }
