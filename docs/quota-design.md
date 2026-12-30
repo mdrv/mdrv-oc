@@ -552,8 +552,16 @@ src/commands/config.rs
 
 New dependency: `toml_edit` 0.25 (`serde` feature) — 8 packages in the
 lock (`winnow`, `toml_parser`, `toml_writer`, `toml_datetime`, `indexmap`,
-`serde_spanned`, `equivalent`), MSRV 1.85. Binary size to be measured with
-Phase 1 (baseline after the deps update: 7 166 968 B, `x86_64-unknown-linux-gnu`).
+`serde_spanned`, `equivalent`), MSRV 1.85.
+
+Binary size (release, `x86_64-unknown-linux-gnu`, stripped): after the deps
+update 7 166 968 B → with Phase 1 **9 070 712 B** (+1.9 MB). The bulk is not
+the quota code itself: the TLS stack is now actually *linked* (before, every
+request went to plain-HTTP localhost, so the linker GC'd the unused crypto),
+and the toml_edit stack (`winnow`, `toml_parser`, `toml_writer`, `indexmap`)
+comes with in-place config editing. Follow-up options if size matters more:
+drop the `tls12` rustls feature, or drop toml_edit in favour of
+write-only TOML serialization.
 
 ## 7. Where Bun 1.5 and TypeScript 7.1 fit
 
