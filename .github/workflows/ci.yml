@@ -4,7 +4,9 @@
 # the test suite on every push — the release job only proves it compiles
 # there, and platform-dependent behaviour (path handling, interactive
 # prompts) is worth catching early. A fourth job compiles with the MSRV
-# declared in Cargo.toml, so the promise there stays true.
+# declared in Cargo.toml, so the promise there stays true. Each test job
+# also parses and builds the embedded Nushell console (actions/nu puts a
+# prebuilt nu on PATH; without one the check skips itself).
 name: ci
 
 on:
@@ -22,6 +24,8 @@ jobs:
           components: clippy
       - run: cargo test --workspace
       - run: cargo clippy --all-targets -- -D warnings
+      - uses: ./.github/actions/nu
+      - run: bash scripts/console-check.sh
 
   test-windows:
     runs-on: windows-latest
@@ -32,6 +36,8 @@ jobs:
           components: clippy
       - run: cargo test --workspace
       - run: cargo clippy --all-targets -- -D warnings
+      - uses: ./.github/actions/nu
+      - run: bash scripts/console-check.sh
 
   test-macos:
     runs-on: macos-latest
@@ -42,6 +48,8 @@ jobs:
           components: clippy
       - run: cargo test --workspace
       - run: cargo clippy --all-targets -- -D warnings
+      - uses: ./.github/actions/nu
+      - run: bash scripts/console-check.sh
 
   # rust-version in Cargo.toml is a promise; this is what keeps it.
   msrv:

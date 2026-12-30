@@ -107,3 +107,10 @@ build | tui debug --keys [d] --size [110 26] | get rows
 one. The result record also carries `selected`, `values` (per-widget state),
 `screen`, and `widgets` (geometry), which is enough to assert layout changes
 without a pty.
+
+The gate's own check is `scripts/console-check.nu`: it `use`s the script,
+builds the tree and insists the quota pane is in it. It is pure nu, so on
+Windows it runs as `nu scripts/console-check.nu`; `scripts/console-check.sh`
+is the bash door to it (`just test`, CI) and skips with a message where nu is
+not installed. In CI, `.github/actions/nu` puts a prebuilt nu 0.118.0 on
+PATH on all three OSes first, so the check is real everywhere.
