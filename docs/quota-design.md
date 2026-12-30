@@ -608,17 +608,32 @@ lock (`winnow`, `toml_parser`, `toml_writer`, `toml_datetime`, `indexmap`,
 `serde_spanned`, `equivalent`), MSRV 1.85.
 
 Binary size (release, `x86_64-unknown-linux-gnu`, stripped): after the deps
-update 7 166 968 B → with Phase 1 **9 070 712 B** (+1.9 MB). The bulk is not
-the quota code itself: the TLS stack is now actually _linked_ (before, every
-request went to plain-HTTP localhost, so the linker GC'd the unused crypto),
-and the toml_edit stack (`winnow`, `toml_parser`, `toml_writer`, `indexmap`)
-comes with in-place config editing. Follow-up options if size matters more:
-drop the `tls12` rustls feature, or drop toml_edit in favour of
-write-only TOML serialization.
+update 7 166 968 B → with Phase 1 9 070 712 B → with everything up to
+v0.4.0 and the follow-ups **9 433 976 B**. `cargo bloat --crates` on that
+build says where it is: 2.2 MiB of generic/monomorphised code it cannot
+attribute, 1.4 MiB `mdrv_oc` itself (serde derive for every spec, config and
+snapshot type), 617 KiB `std`, then the TLS stack (rustls 496 + ring 299 +
+webpki 60 + ureq/ureq_proto 304 ≈ 1.2 MiB), `zstd_sys` 346, `clap_builder`
+338, jiff 194, serde_json 118, and the whole toml_edit stack only ~170 KiB.
+So the earlier follow-up ideas (drop `tls12`, drop toml_edit) were aiming at
+the small parts. The profile was the lever — measured 2026-12-30:
+
+| build                                        | bytes     | vs. before |
+| -------------------------------------------- | --------- | ---------- |
+| `opt-level 3`, default LTO (what shipped)    | 9 433 976 | —          |
+| `lto = "fat"`, `codegen-units = 1`           | 8 462 952 | −10.3 %    |
+| + `opt-level = "s"` (**now in Cargo.toml**)  | 5 584 744 | −40.8 %    |
+| fat LTO + `panic = "abort"` (no opt-level s) | 8 065 768 | −14.5 %    |
+
+mdrv-oc waits on HTTP and SQLite, never on its own arithmetic, so `"s"` costs
+nothing felt; `panic` stays unwind (abort would buy ~7 % more and change
+what a panicking daemon does). Dropping `tls12` from our `rustls` feature
+list was measured too: 0 bytes, because ureq's own rustls features turn it
+back on in the unified build.
 
 11. **Burn rate and ETA** (2026-12-30, after v0.4.0). `Store.history` keeps
     every good reading of a primary window for 24 hours (cap 2000 per
-    provider); `Store::burn` needs two readings of the *current* cycle at
+    provider); `Store::burn` needs two readings of the _current_ cycle at
     least 5 minutes apart inside the last 30 minutes and reports
     used-percent per hour, `None` while idle or right after a reset. The
     merged snapshot carries `burn_pct_per_hour` and `eta_ms`; templates get

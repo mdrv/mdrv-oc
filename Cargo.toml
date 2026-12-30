@@ -18,7 +18,6 @@ rust-version = "1.89"
 authors = ["Umar Alfarouk <medrivia@gmail.com>"]
 license = "MIT"
 description = "Inspect and manipulate the OpenCode SQLite database (sessions, projects)"
-
 repository = "https://github.com/mdrv/mdrv-oc"
 readme = "README.md"
 keywords = ["opencode", "sqlite", "cli", "database", "session"]
@@ -114,5 +113,12 @@ toml_edit = { version = "0.25", features = ["serde"] }
 pretty_assertions = "1.4.1"   # coloured diff output in failing tests
 
 # Trim the shipped binaries; the release assets bundle them directly.
+# Size over speed: mdrv-oc waits on HTTP and SQLite, never on its own
+# arithmetic, and the binary is downloaded six times per release. Measured
+# 2026-12-30 on x86_64-linux-gnu: opt-level 3 + thin LTO 9.43 MB, fat LTO
+# alone 8.46 MB, fat LTO + opt-level "s" 5.58 MB (-41 %).
 [profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = true
