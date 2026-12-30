@@ -32,6 +32,11 @@ pub const DEFAULT_STOP: &str = "⏹ {label} quota is {exhausted} ({pct}). Stop n
 /// under `warn_pct` again.
 pub const DEFAULT_RESUME: &str = "✅ {label} quota is back ({pct} used, resets {reset_in}). You may continue where you left off.";
 
+/// Sent when the guard routes a session to another provider; `{target}`
+/// comes from the route rule, not the snapshot.
+pub const DEFAULT_ROUTE: &str =
+    "🔀 {label} quota is at {pct} — your model was switched to {target}. Continue the work there.";
+
 /// Every placeholder a template may use.
 pub const PLACEHOLDERS: &[&str] = &[
     "label",
@@ -50,6 +55,7 @@ pub const PLACEHOLDERS: &[&str] = &[
     "stale",
     "error",
     "exhausted",
+    "target",
     "windows",
     "warnings",
 ];
@@ -105,11 +111,29 @@ fn pieces(template: &str) -> Vec<Piece<'_>> {
 /// Render `template` for `snap`. Unknown placeholders are copied through
 /// verbatim so a typo is seen rather than silently blanked.
 pub fn render(template: &str, snap: &QuotaSnapshot, now: i64, colour: bool) -> String {
+    render_with(template, snap, now, colour, &[])
+}
+
+/// Like [`render`], with extra `name → value` placeholders (used for
+/// `{target}` in route messages). Extras win over the snapshot.
+pub fn render_with(
+    template: &str,
+    snap: &QuotaSnapshot,
+    now: i64,
+    colour: bool,
+    extra: &[(&str, &str)],
+) -> String {
     pieces(template)
         .into_iter()
         .map(|piece| match piece {
             Piece::Text(text) => text.to_owned(),
-            Piece::Placeholder(name) => expand(name, snap, now, colour),
+            Piece::Placeholder(name) => {
+                if let Some((_, value)) = extra.iter().find(|(n, _)| *n == name) {
+                    value.to_string()
+                } else {
+                    expand(name, snap, now, colour)
+                }
+            }
         })
         .collect()
 }
@@ -416,12 +440,19 @@ mod tests {
 
     #[test]
     fn templates_validate_and_render_end_to_end() {
-        for t in [DEFAULT_LINE, DEFAULT_DETAIL, DEFAULT_WARN, DEFAULT_STOP, DEFAULT_RESUME] {
+        for t in [
+            DEFAULT_LINE,
+            DEFAULT_DETAIL,
+            DEFAULT_WARN,
+            DEFAULT_STOP,
+            DEFAULT_RESUME,
+            DEFAULT_ROUTE,
+        ] {
             validate(t).unwrap();
         }
         assert_eq!(
             validate("{label} {nope}").unwrap_err(),
-            "unknown placeholder {nope} (known: {label} {provider} {status} {mark} {plan} {pct} {bar} {used} {limit} {unit} {reset} {reset_in} {ago} {stale} {error} {exhausted} {windows} {warnings})"
+            "unknown placeholder {nope} (known: {label} {provider} {status} {mark} {plan} {pct} {bar} {used} {limit} {unit} {reset} {reset_in} {ago} {stale} {error} {exhausted} {target} {windows} {warnings})"
         );
         assert!(
             validate("{open").is_ok(),
@@ -463,6 +494,22 @@ mod tests {
                 fmt_clock(now + 3_600_000)
             )
         );
+    }
+
+    #[test]
+    fn route_templates_get_the_target() {
+        let snap = snap(Level::Warn, 50.0, None);
+        let text = render_with(
+            "{label} → {target} at {pct}",
+            &snap,
+            1_000_000,
+            false,
+            &[("target", "zaleris/deepseek-v4.1-flash-1214")],
+        );
+        assert_eq!(text, "GLM → zaleris/deepseek-v4.1-flash-1214 at 50.0%");
+        // Without extras the placeholder copies through verbatim — a typo
+        // is seen, not silently blanked.
+        assert_eq!(render("{target}", &snap, 1_000_000, false), "{target}");
     }
 
     #[test]

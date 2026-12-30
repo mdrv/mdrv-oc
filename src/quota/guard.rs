@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, Subagents};
+use crate::config::{Config, RouteAt, RouteRule, Subagents};
 use crate::error::{Error, Result};
 use crate::quota::format;
 use crate::quota::snapshot::{Level, QuotaSnapshot, SCHEMA, WindowStat, state_dir};
@@ -49,6 +49,9 @@ pub struct TickReport {
     /// `(session id, provider id)` pairs the guard sent a resume message
     /// to this tick (a session it had stopped, now back under warn).
     pub resumed: Vec<(String, String)>,
+    /// `(session id, provider id, target model)` triples the guard
+    /// routed this tick via `[[quota.routes]]`.
+    pub routed: Vec<(String, String, String)>,
     /// `session id → canonical provider id` for every session the server
     /// listed (running or not) that carries a model.
     pub session_providers: BTreeMap<String, String>,
@@ -96,6 +99,12 @@ fn act(
     // carries a model; running or idle, both are useful to callers).
     let mut canon: BTreeMap<String, String> = BTreeMap::new();
     let mut report = TickReport::default();
+    // A window that reset a moment ago resumes its stopped sessions even
+    // before the fresh reading confirms it — that is the point.
+    if cfg.quota.guard.resume_at_reset {
+        resume_at_reset(state, ep, &sessions, snapshots, cfg, now_ms(), &mut report);
+    }
+
     for session in &sessions {
         if let Some(model) = &session.model {
             let pid = canonical(&mut canon, ep, &model.provider)?;
@@ -145,11 +154,79 @@ fn act(
             if is_subagent && cfg.quota.guard.subagents == Subagents::Ignore {
                 continue;
             }
+            // Routing: when a `[[quota.routes]]` rule matches this
+            // provider at this level, move the session before any
+            // warning — the route message says where it now runs. A
+            // routed (or stopped) cycle is never warned again.
+            if let Some(rule) = route_for(cfg, &snap.provider, snap.level) {
+                let route_key = dedupe_key(session, &snap.provider, &window);
+                let routed = state
+                    .entries
+                    .get(&route_key)
+                    .is_some_and(|entry| entry.action == "route" || entry.action == "stop");
+                if !routed
+                    && let Some((to_provider, to_model)) = rule.target()
+                {
+                    match server::switch_model(ep, &session.id, &to_provider, &to_model) {
+                        Ok(()) => {
+                            let template = cfg
+                                .quota
+                                .format
+                                .get("route")
+                                .unwrap_or(format::DEFAULT_ROUTE)
+                                .to_owned();
+                            let text = format::render_with(
+                                &template,
+                                snap,
+                                now,
+                                false,
+                                &[("target", rule.model.as_str())],
+                            );
+                            if let Err(e) = server::synthetic(ep, &session.id, &text) {
+                                eprintln!("✗ route notice {} failed: {e:#}", session.id);
+                            }
+                            eprintln!(
+                                "🔀 routed {} ({}) → {}",
+                                session.title.as_deref().unwrap_or(session.id.as_str()),
+                                snap.provider,
+                                rule.model
+                            );
+                            log_action(
+                                now,
+                                "route",
+                                &session.id,
+                                &snap.provider,
+                                snap.pct().unwrap_or_default(),
+                            );
+                            report.routed.push((
+                                session.id.clone(),
+                                snap.provider.clone(),
+                                rule.model.clone(),
+                            ));
+                            state.entries.insert(
+                                route_key,
+                                GuardEntry {
+                                    action: "route".into(),
+                                    pct: snap.pct().unwrap_or_default(),
+                                    at_ms: now,
+                                },
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!("✗ route {} failed: {e:#}", session.id);
+                            // not recorded — retried on the next tick
+                        }
+                    }
+                }
+            }
             let stop_wanted = snap.level == Level::Stop
                 && !(is_subagent && cfg.quota.guard.subagents == Subagents::Warn);
             let key = dedupe_key(session, &snap.provider, &window);
             let already = state.entries.get(&key).is_some_and(|entry| {
-                entry.action == "stop" || (entry.action == "warn" && !stop_wanted)
+                entry.action == "stop"
+                    || entry.action == "route"
+                    || (entry.action == "warn" && !stop_wanted)
             });
             if already {
                 continue;
@@ -171,7 +248,7 @@ fn act(
                 continue; // not recorded — retried on the next tick
             }
             eprintln!(
-                "⚠ {kind} {} ({}) — {} {}%",
+                "⚠ {kind} {} ({}) — {} {}",
                 session.title.as_deref().unwrap_or(session.id.as_str()),
                 snap.provider,
                 snap.label,
@@ -225,42 +302,127 @@ fn resume_back(
             let session_id = key.split('|').next().unwrap_or("").to_owned();
             // Resume only main sessions that still exist: a subagent
             // cannot continue on its own, and a closed session has
-            // nobody to wake. Either way the entry clears.
+            // nobody to wake. Either way the entry clears — only a
+            // failed send is retried on the next tick.
             if let Some(session) = sessions
                 .iter()
                 .find(|s| s.id == session_id && s.parent_id.is_none())
             {
-                let template = cfg
-                    .quota
-                    .format
-                    .get("resume")
-                    .unwrap_or(format::DEFAULT_RESUME)
-                    .to_owned();
-                let text = format::render(&template, snap, now, false);
-                if let Err(e) = server::synthetic(ep, &session.id, &text) {
-                    eprintln!("✗ resume {} failed: {e:#}", session.id);
-                    continue; // keep the entry — retried on the next tick
+                if send_resume(ep, session, snap, cfg, now, report) {
+                    state.entries.remove(&key);
                 }
-                eprintln!(
-                    "✅ resumed {} ({}) — {} {}%",
-                    session.title.as_deref().unwrap_or(session.id.as_str()),
-                    snap.provider,
-                    snap.label,
-                    format::fmt_pct(snap.pct().unwrap_or_default())
-                );
-                log_action(
-                    now,
-                    "resume",
-                    &session.id,
-                    &snap.provider,
-                    snap.pct().unwrap_or_default(),
-                );
-                report
-                    .resumed
-                    .push((session.id.clone(), snap.provider.clone()));
+            } else {
+                state.entries.remove(&key);
             }
+        } else {
+            // warn-only history clears silently
+            state.entries.remove(&key);
         }
-        state.entries.remove(&key);
+    }
+}
+
+/// Send the resume message for one session. Returns false when the send
+/// failed (the caller keeps the dedupe entry and retries next tick).
+fn send_resume(
+    ep: &Endpoint,
+    session: &ServerSession,
+    snap: &QuotaSnapshot,
+    cfg: &Config,
+    now: i64,
+    report: &mut TickReport,
+) -> bool {
+    // A guard-level custom message wins over the template system; both
+    // fall back to the built-in default.
+    let template = cfg
+        .quota
+        .guard
+        .resume_message
+        .clone()
+        .or_else(|| cfg.quota.format.get("resume").map(str::to_owned))
+        .unwrap_or_else(|| format::DEFAULT_RESUME.to_owned());
+    let text = format::render(&template, snap, now, false);
+    if let Err(e) = server::synthetic(ep, &session.id, &text) {
+        eprintln!("✗ resume {} failed: {e:#}", session.id);
+        return false;
+    }
+    eprintln!(
+        "✅ resumed {} ({}) — {} {}%",
+        session.title.as_deref().unwrap_or(session.id.as_str()),
+        snap.provider,
+        snap.label,
+        format::fmt_pct(snap.pct().unwrap_or_default())
+    );
+    log_action(
+        now,
+        "resume",
+        &session.id,
+        &snap.provider,
+        snap.pct().unwrap_or_default(),
+    );
+    report
+        .resumed
+        .push((session.id.clone(), snap.provider.clone()));
+    true
+}
+
+/// Stop entries whose window reset passed (plus one second) resume even
+/// without a fresh Ok reading — unless the provider is *still* at stop
+/// (say a weekly window burning), in which case the entry stays for the
+/// level-based path. This is what makes an agent continue on its own a
+/// moment after the limit resets.
+fn resume_at_reset(
+    state: &mut GuardState,
+    ep: &Endpoint,
+    sessions: &[ServerSession],
+    snapshots: &[QuotaSnapshot],
+    cfg: &Config,
+    now: i64,
+    report: &mut TickReport,
+) {
+    const RESUME_AFTER_MS: i64 = 1_000;
+    let plan: Vec<(String, String, Option<i64>)> = state
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.action == "stop")
+        .map(|(key, _)| {
+            // key = session|provider|window|resets_at_ms
+            let fields: Vec<&str> = key.split('|').collect();
+            (
+                key.clone(),
+                fields.first().copied().unwrap_or("").to_owned(),
+                fields.get(3).and_then(|s| s.parse::<i64>().ok()),
+            )
+        })
+        .collect();
+    for (key, session_id, resets_at_ms) in plan {
+        let Some(resets_at_ms) = resets_at_ms else {
+            continue; // no reset known — the level-based path decides
+        };
+        if now < resets_at_ms + RESUME_AFTER_MS {
+            continue;
+        }
+        let provider = key.split('|').nth(1).unwrap_or("").to_owned();
+        // Still exhausted on another window? Wait for the reset of that
+        // one (the level-based path resumes when it clears).
+        if snapshots
+            .iter()
+            .any(|s| s.provider == provider && s.level == Level::Stop)
+        {
+            continue;
+        }
+        let Some(snap) = snapshots.iter().find(|s| s.provider == provider) else {
+            continue; // no reading yet — the next tick has one
+        };
+        let Some(session) = sessions
+            .iter()
+            .find(|s| s.id == session_id && s.parent_id.is_none())
+        else {
+            state.entries.remove(&key); // session gone — nobody to wake
+            continue;
+        };
+        if send_resume(ep, session, snap, cfg, now, report) {
+            state.entries.remove(&key);
+        }
     }
 }
 
@@ -344,6 +506,18 @@ fn read_log_at(path: &Path, n: usize) -> Vec<(String, String, String, String, St
             ))
         })
         .collect()
+}
+
+/// The first `[[quota.routes]]` rule matching this provider at this
+/// level. `warn` routes also fire once the provider reaches stop.
+fn route_for<'a>(cfg: &'a Config, provider: &str, level: Level) -> Option<&'a RouteRule> {
+    cfg.quota.routes.iter().find(|rule| {
+        rule.from == provider
+            && match rule.at {
+                RouteAt::Warn => level >= Level::Warn,
+                RouteAt::Stop => level == Level::Stop,
+            }
+    })
 }
 
 /// One dedupe entry per (session, provider, window, reset): the reset
@@ -496,6 +670,8 @@ mod tests {
                 ("POST /api/session/ses_1/synthetic", "200 OK", "{}"),
                 ("POST /api/session/ses_2/synthetic", "200 OK", "{}"),
                 ("POST /api/session/ses_1/interrupt", "200 OK", "{}"),
+                ("POST /api/session/ses_1/model", "200 OK", "{}"),
+                ("POST /api/session/ses_2/model", "200 OK", "{}"),
             ]),
             &[],
         )
@@ -517,6 +693,12 @@ mod tests {
     }
 
     fn snap(pct: f64) -> QuotaSnapshot {
+        snap_with_resets(pct, 1_798_616_886_541)
+    }
+
+    /// A snapshot with a chosen window reset, so tests can place the
+    /// reset in the past or the future.
+    fn snap_with_resets(pct: f64, resets_at_ms: i64) -> QuotaSnapshot {
         let mut s = QuotaSnapshot::empty("zai-coding-plan", "GLM");
         s.windows = vec![WindowStat {
             name: "5h".into(),
@@ -524,7 +706,7 @@ mod tests {
             used: None,
             limit: None,
             unit: None,
-            resets_at_ms: Some(1_798_616_886_541),
+            resets_at_ms: Some(resets_at_ms),
             primary: true,
             level: Level::Unknown,
         }];
@@ -846,12 +1028,178 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_session_continues_a_second_after_the_reset() {
+        let mock = mock();
+        let ep = ep(&mock);
+        let cfg = Config::default();
+        let mut state = GuardState::default();
+        let resets = now_ms() - 2_000;
+        state.entries.insert(
+            format!("ses_1|zai-coding-plan|5h|{resets}"),
+            GuardEntry {
+                action: "stop".into(),
+                pct: 99.4,
+                at_ms: resets,
+            },
+        );
+        let snapshots = vec![snap(10.0)];
+        let report = act(&mut state, &ep, &cfg, &snapshots).unwrap();
+        assert_eq!(
+            report.resumed,
+            vec![("ses_1".to_owned(), "zai-coding-plan".to_owned())]
+        );
+        assert_eq!(hits(&mock, "post /api/session/ses_1/synthetic"), 1);
+        assert!(state.entries.is_empty());
+        // The level pass must not send a second "quota is back".
+        act(&mut state, &ep, &cfg, &snapshots).unwrap();
+        assert_eq!(hits(&mock, "post /api/session/ses_1/synthetic"), 1);
+    }
+
+    #[test]
+    fn the_reset_resume_waits_while_the_provider_is_still_at_stop() {
+        let mock = mock();
+        let ep = ep(&mock);
+        let cfg = Config::default();
+        let mut state = GuardState::default();
+        let resets = now_ms() - 2_000;
+        state.entries.insert(
+            format!("ses_1|zai-coding-plan|5h|{resets}"),
+            GuardEntry {
+                action: "stop".into(),
+                pct: 99.4,
+                at_ms: resets,
+            },
+        );
+        // Same cycle, still stop (say a weekly window burning): the
+        // reset passed but the provider never dipped — the entry stays,
+        // ses_1 gets nothing, and the fresh cycle still warns ses_2.
+        let snapshots = vec![snap_with_resets(100.0, resets)];
+        let report = act(&mut state, &ep, &cfg, &snapshots).unwrap();
+        assert!(report.resumed.is_empty());
+        assert_eq!(hits(&mock, "post /api/session/ses_1/synthetic"), 0);
+        assert!(state
+            .entries
+            .contains_key(&format!("ses_1|zai-coding-plan|5h|{resets}")));
+        assert_eq!(hits(&mock, "post /api/session/ses_2/synthetic"), 1);
+    }
+
+    #[test]
+    fn a_custom_resume_message_wins() {
+        let mock = mock();
+        let ep = ep(&mock);
+        let mut cfg = Config::default();
+        cfg.quota.guard.resume_message =
+            Some("back online for {label} — you may continue".to_owned());
+        let mut state = GuardState::default();
+        let resets = now_ms() - 2_000;
+        state.entries.insert(
+            format!("ses_1|zai-coding-plan|5h|{resets}"),
+            GuardEntry {
+                action: "stop".into(),
+                pct: 99.4,
+                at_ms: resets,
+            },
+        );
+        let snapshots = vec![snap(10.0)];
+        act(&mut state, &ep, &cfg, &snapshots).unwrap();
+        let sent = mock
+            .requests()
+            .into_iter()
+            .find(|r| r.contains("post /api/session/ses_1/synthetic"))
+            .unwrap();
+        // The request log is lowercased.
+        assert!(sent.contains("back online for glm — you may continue"), "{sent}");
+    }
+
+    #[test]
+    fn a_route_moves_a_running_session_to_the_target_model() {
+        let mock = mock();
+        let ep = ep(&mock);
+        let mut cfg = Config::default();
+        cfg.quota.routes = vec![RouteRule {
+            from: "zai-coding-plan".into(),
+            at: RouteAt::Warn,
+            model: "zaleris/deepseek-v4.1-flash-1214".into(),
+        }];
+        let mut state = GuardState::default();
+        // 97.5 % is warn — a warn-level route fires already.
+        let snapshots = vec![snap(97.5)];
+        let report = act(&mut state, &ep, &cfg, &snapshots).unwrap();
+        assert_eq!(report.routed.len(), 2, "{:?}", report.routed);
+        assert_eq!(
+            report.routed[0],
+            (
+                "ses_1".to_owned(),
+                "zai-coding-plan".to_owned(),
+                "zaleris/deepseek-v4.1-flash-1214".to_owned()
+            )
+        );
+        assert_eq!(hits(&mock, "post /api/session/ses_1/model"), 1);
+        assert_eq!(hits(&mock, "post /api/session/ses_2/model"), 1);
+        let switch = mock
+            .requests()
+            .into_iter()
+            .find(|r| r.contains("post /api/session/ses_1/model"))
+            .unwrap();
+        assert!(switch.contains(r#""providerid":"zaleris""#), "{switch}");
+        assert!(switch.contains("deepseek-v4.1-flash-1214"));
+        // The route notice names the target; no warn was sent.
+        assert_eq!(hits(&mock, "post /api/session/ses_1/synthetic"), 1);
+        let notice = mock
+            .requests()
+            .into_iter()
+            .find(|r| r.contains("post /api/session/ses_1/synthetic"))
+            .unwrap();
+        assert!(notice.contains("switched to zaleris/deepseek-v4.1-flash-1214"));
+        // A second tick routes nothing further.
+        act(&mut state, &ep, &cfg, &snapshots).unwrap();
+        assert_eq!(hits(&mock, "post /api/session/ses_1/model"), 1);
+        assert_eq!(hits(&mock, "post /api/session/ses_1/synthetic"), 1);
+    }
+
+    #[test]
+    fn a_stop_route_waits_for_the_stop_threshold() {
+        let mock = mock();
+        let ep = ep(&mock);
+        let mut cfg = Config::default();
+        cfg.quota.routes = vec![RouteRule {
+            from: "zai-coding-plan".into(),
+            at: RouteAt::Stop,
+            model: "zaleris/deepseek-v4.1-flash-1214".into(),
+        }];
+        let mut state = GuardState::default();
+        let snapshots = vec![snap(97.5)];
+        let report = act(&mut state, &ep, &cfg, &snapshots).unwrap();
+        assert!(report.routed.is_empty());
+        assert_eq!(hits(&mock, "/model"), 0);
+        // The plain warn pass still runs.
+        assert_eq!(hits(&mock, "post /api/session/ses_1/synthetic"), 1);
+    }
+
+    #[test]
+    fn an_idle_session_is_never_routed() {
+        let mock = mock();
+        let ep = ep(&mock);
+        let mut cfg = Config::default();
+        cfg.quota.routes = vec![RouteRule {
+            from: "zai-coding-plan".into(),
+            at: RouteAt::Warn,
+            model: "zaleris/m2".into(),
+        }];
+        let mut state = GuardState::default();
+        let snapshots = vec![snap(97.5)];
+        act(&mut state, &ep, &cfg, &snapshots).unwrap();
+        assert_eq!(hits(&mock, "post /api/session/ses_3/model"), 0);
+    }
+
+    #[test]
     fn an_unknown_level_touches_no_history() {        let mock = mock();
         let cfg = Config::default();
         let mut state = GuardState {
             schema: SCHEMA,
             entries: BTreeMap::from([(
-                "ses_1|zai-coding-plan|5h|1798616886541".to_owned(),
+                // A future reset: the reset-time path must not fire yet.
+                format!("ses_1|zai-coding-plan|5h|{}", now_ms() + 60_000),
                 GuardEntry {
                     action: "stop".into(),
                     pct: 99.4,

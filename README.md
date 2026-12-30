@@ -290,11 +290,34 @@ recovers. Each warn/interrupt is deduped in `<state>/mdrv-oc/guard.json`
 (one entry per session, provider and window), so a new window cycle warns
 again.
 
+A session the guard interrupted gets one "quota is back" message when the
+provider reads under `warn_pct` again, and — with `quota.guard.resume_at_reset`
+(default on) — even one second after the exhausted window's reset time,
+without waiting for a fresh reading. `quota.guard.resume_message` overrides
+that text. Every action lands in `<state>/mdrv-oc/guard.log` (rotates at
+512 KiB); `mdrv-oc daemon status` shows the last few.
+
+Routes move a session to another provider's model instead of dying with
+its quota — useful when one provider runs out at 97 % but another has
+room:
+
 ```sh
 mdrv-oc config set quota.guard.enabled false          # turn the guard off
 mdrv-oc config set quota.guard.subagents interrupt    # warn | interrupt | ignore
 mdrv-oc config set quota.guard.hold_scheduled false   # deliver into a dead quota anyway
 ```
+
+```toml
+# ~/.config/mdrv-oc/config.toml
+[[quota.routes]]
+from = "zai-coding-plan" # canonical id or alias
+at = "warn" # "warn" (default) or "stop"
+model = "zaleris/deepseek-v4.1-flash-1214" # target PROVIDER/MODEL
+```
+
+A routed session's model is switched (`POST /api/session/{id}/model`) once
+per window cycle and the agent is told where it now runs
+(`[quota.format] route` template, `{target}` holds the target model).
 
 The warn/stop texts come from the `[quota.format]` templates and are
 per-provider overridable together with the thresholds — warn at 90 %,

@@ -524,6 +524,23 @@ Runs on every daemon tick (20 s) when `quota.guard.enabled` (default on);
    is held — not claimed, no attempt counted — with `held_ms`/`held_reason`
    on the job, shown as `held: …` in `session prompt list`; the hold is
    re-announced only when the reason changes.
+9. Routes (`[[quota.routes]]`, shipped the same day): when a rule's
+   `from` provider matches the snapshot at the rule's `at` level
+   (`warn` fires from warn_pct up, `stop` only at stop), the running
+   session's model is switched to `model` = `PROVIDER/MODEL` via `POST
+   /api/session/{id}/model`, once per session + provider + window
+   (action `route` in guard.json; a routed cycle is never warned about
+   the same window). The agent is told where it now runs via the
+   `[quota.format] route` text — `{target}` holds the target model.
+10. Resume (shipped the same day): when a provider reads `ok`, all its
+    warn/stop history clears; a session with a `stop` entry gets one
+    "quota is back" (`[quota.format] resume` or the built-in). With
+    `quota.guard.resume_at_reset` (default on) a `stop` entry also
+    resumes one second after its window's `resets_at_ms`, even without a
+    fresh ok reading — unless the provider is _still_ at stop on another
+    window. `quota.guard.resume_message` overrides the text. Every
+    action appends to `<state>/mdrv-oc/guard.log` (512 KiB, rotates to
+    `guard.log.1`), shown by `daemon status`.
 
 One manual end-to-end run confirmed the hold: a `--new` job with a zaleris
 model override stayed pending with the reason while the planted stop was

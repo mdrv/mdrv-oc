@@ -60,6 +60,10 @@ pub struct QuotaConfig {
     /// The guard: warn running agents before the quota is up, interrupt at
     /// stop, hold scheduled prompts aimed at an exhausted provider.
     pub guard: GuardConfig,
+    /// Session routing: when a provider crosses a threshold, move its
+    /// running sessions to another provider's model.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<RouteRule>,
     /// Per-source settings, keyed by source id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderSettings>,
@@ -77,6 +81,7 @@ impl Default for QuotaConfig {
             spec_dir: None,
             format: Format::default(),
             guard: GuardConfig::default(),
+            routes: Vec::new(),
             providers: BTreeMap::new(),
             commands: BTreeMap::new(),
         }
@@ -113,9 +118,58 @@ impl QuotaConfig {
     }
 }
 
+/// `[quota.routes]` — move a session to another provider's model when
+/// its current provider crosses a threshold, e.g.
+///
+/// ```toml
+/// [[quota.routes]]
+/// from = "zai-coding-plan"          # canonical id or alias
+/// at = "warn"                       # "warn" (default) or "stop"
+/// model = "zaleris/deepseek-v4.1-flash-1214"  # target PROVIDER/MODEL
+/// ```
+///
+/// The guard switches the session's model (`POST /api/session/{id}/model`)
+/// once per window cycle and tells the agent where it now runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteRule {
+    /// Provider (canonical id or alias) whose exhaustion triggers the move.
+    pub from: String,
+    /// Fire at the warn threshold (default) or only at stop.
+    #[serde(default)]
+    pub at: RouteAt,
+    /// Target model as `PROVIDER/MODEL`.
+    pub model: String,
+}
+
+/// The threshold a route fires at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteAt {
+    /// Switch as soon as the provider reads at or above warn_pct.
+    #[default]
+    Warn,
+    /// Switch only when the provider is exhausted (stop_pct).
+    Stop,
+}
+
+impl RouteRule {
+    /// The target as (provider, model), splitting on the first `/`.
+    pub fn target(&self) -> Option<(String, String)> {
+        let (provider, model) = self.model.split_once('/')?;
+        let provider = provider.trim();
+        let model = model.trim();
+        if provider.is_empty() || model.is_empty() {
+            return None;
+        }
+        Some((provider.to_owned(), model.to_owned()))
+    }
+}
+
 /// `[quota.guard]` — the daemon watches the readings and acts on running
 /// sessions: warn at `warn_pct` (steered synthetic message), interrupt at
-/// `stop_pct`, and hold scheduled prompts aimed at an exhausted provider.
+/// `stop_pct`, hold scheduled prompts aimed at an exhausted provider, and
+/// move sessions to another provider via `[[quota.routes]]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GuardConfig {
@@ -126,6 +180,17 @@ pub struct GuardConfig {
     /// Keep scheduled prompts pending while their target provider is at
     /// stop, instead of delivering into an agent that cannot work.
     pub hold_scheduled: bool,
+    /// Continue a session the guard stopped, one second after the
+    /// exhausted window's reset time, without waiting for a fresh
+    /// reading to drop under warn_pct. Default on. The message comes
+    /// from `resume_message` (or `[quota.format] resume`, or the
+    /// built-in default).
+    pub resume_at_reset: bool,
+    /// The text sent to a resumed session, e.g.
+    /// "quota reset — you may continue where you left off".
+    /// Placeholders: {label} {pct} {reset_in} …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_message: Option<String>,
 }
 
 impl Default for GuardConfig {
@@ -134,6 +199,8 @@ impl Default for GuardConfig {
             enabled: true,
             subagents: Subagents::default(),
             hold_scheduled: true,
+            resume_at_reset: true,
+            resume_message: None,
         }
     }
 }
@@ -194,6 +261,10 @@ pub struct Format {
     pub stop: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume: Option<String>,
+    /// Sent when the guard moves a session to another provider
+    /// (`[[quota.routes]]`). `{target}` holds `PROVIDER/MODEL`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
 }
 
 impl Format {
@@ -204,6 +275,7 @@ impl Format {
             "warn" => self.warn.as_deref(),
             "stop" => self.stop.as_deref(),
             "resume" => self.resume.as_deref(),
+            "route" => self.route.as_deref(),
             _ => None,
         }
     }
