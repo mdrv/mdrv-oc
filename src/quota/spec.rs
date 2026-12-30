@@ -821,8 +821,14 @@ impl Spec {
             let found = path::get(body, p);
             let (ok, note) = match found {
                 Some(v) => (true, format!("would read as {v}")),
-                None if success => (true, "absent here — only consulted when the call fails".into()),
-                None => (false, "no such path (the call failed, and this found nothing)".into()),
+                None if success => (
+                    true,
+                    "absent here — only consulted when the call fails".into(),
+                ),
+                None => (
+                    false,
+                    "no such path (the call failed, and this found nothing)".into(),
+                ),
             };
             rows.push(AuditRow {
                 what: "error_message".into(),
@@ -936,7 +942,10 @@ impl Spec {
         if let Some(resets) = &window.resets_at {
             let found = path::get(body, &resets.path);
             let (ok, note) = match found {
-                None => (true, "absent (optional — the window just has no reset)".into()),
+                None => (
+                    true,
+                    "absent (optional — the window just has no reset)".into(),
+                ),
                 Some(v) if resets.unit == Unit::Iso8601 => {
                     let parses = v
                         .as_str()
@@ -968,7 +977,12 @@ impl Spec {
 
 /// An audit row for a path expected to hold a number. `scaled` is the
 /// number after the window's `scale` (1.0 when none is set).
-fn number_row(what: String, spec_path: &str, found: Option<&Value>, scaled: Option<f64>) -> AuditRow {
+fn number_row(
+    what: String,
+    spec_path: &str,
+    found: Option<&Value>,
+    scaled: Option<f64>,
+) -> AuditRow {
     AuditRow {
         what,
         path: spec_path.to_owned(),
@@ -987,9 +1001,10 @@ fn count_matches(root: &Value, base: &Base) -> usize {
         Some(Value::Array(items)) => items
             .iter()
             .filter(|item| {
-                base.filter
-                    .iter()
-                    .all(|(key, want)| item.get(key).is_some_and(|got| path::values_equal(got, want)))
+                base.filter.iter().all(|(key, want)| {
+                    item.get(key)
+                        .is_some_and(|got| path::values_equal(got, want))
+                })
             })
             .count(),
         Some(_) => 1,
@@ -1328,8 +1343,19 @@ resets_at = { path = "when", unit = "iso8601" }
         let mut broken = body.clone();
         broken["plan_daily_micro"] = json!("not-a-number");
         let rows = builtin("zaleris").audit(&broken, 200);
-        assert!(!rows.iter().find(|r| r.what == "window daily: var plan").unwrap().ok);
-        assert!(rows.iter().find(|r| r.what == "window daily: used").unwrap().ok);
+        assert!(
+            !rows
+                .iter()
+                .find(|r| r.what == "window daily: var plan")
+                .unwrap()
+                .ok
+        );
+        assert!(
+            rows.iter()
+                .find(|r| r.what == "window daily: used")
+                .unwrap()
+                .ok
+        );
 
         // A window that does not apply to this plan is flagged, not hidden.
         let zai: Value = serde_json::from_str(ZAI_LITE).unwrap();
@@ -1339,10 +1365,7 @@ resets_at = { path = "when", unit = "iso8601" }
             .filter(|r| r.what.starts_with("window 5h: base"))
             .count();
         assert_eq!(base, 2); // TOKENS_LIMIT and CREDIT_LIMIT alternatives
-        let credit = rows
-            .iter()
-            .find(|r| r.what == "window 7d: base")
-            .unwrap();
+        let credit = rows.iter().find(|r| r.what == "window 7d: base").unwrap();
         assert!(!credit.ok);
         assert!(credit.note.contains("no element matched"));
     }

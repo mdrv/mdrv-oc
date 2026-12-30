@@ -164,9 +164,7 @@ fn act(
                     .entries
                     .get(&route_key)
                     .is_some_and(|entry| entry.action == "route" || entry.action == "stop");
-                if !routed
-                    && let Some((to_provider, to_model)) = rule.target()
-                {
+                if !routed && let Some((to_provider, to_model)) = rule.target() {
                     match server::switch_model(ep, &session.id, &to_provider, &to_model) {
                         Ok(()) => {
                             let template = cfg
@@ -449,14 +447,7 @@ fn log_action(now: i64, kind: &str, session_id: &str, provider: &str, pct: f64) 
 }
 
 /// The real append, pointed at an explicit dir so tests can isolate it.
-fn log_action_at(
-    dir: &Path,
-    now: i64,
-    kind: &str,
-    session_id: &str,
-    provider: &str,
-    pct: f64,
-) {
+fn log_action_at(dir: &Path, now: i64, kind: &str, session_id: &str, provider: &str, pct: f64) {
     let path = dir.join("guard.log");
     if let Ok(meta) = std::fs::metadata(&path)
         && meta.len() > LOG_MAX
@@ -522,7 +513,8 @@ fn route_for<'a>(cfg: &'a Config, provider: &str, level: Level) -> Option<&'a Ro
 
 /// One dedupe entry per (session, provider, window, reset): the reset
 /// timestamp in the key means a new window cycle warns again.
-fn dedupe_key(session: &ServerSession, provider: &str, window: &WindowRef) -> String {    format!(
+fn dedupe_key(session: &ServerSession, provider: &str, window: &WindowRef) -> String {
+    format!(
         "{}|{}|{}|{}",
         session.id,
         provider,
@@ -946,11 +938,19 @@ mod tests {
             entries: BTreeMap::from([
                 (
                     "ses_1|zai-coding-plan|5h|1798616886541".to_owned(),
-                    GuardEntry { action: "warn".into(), pct: 97.5, at_ms: now_ms() - 1_000 },
+                    GuardEntry {
+                        action: "warn".into(),
+                        pct: 97.5,
+                        at_ms: now_ms() - 1_000,
+                    },
                 ),
                 (
                     "ses_1|zai-coding-plan|5h|0".to_owned(),
-                    GuardEntry { action: "warn".into(), pct: 98.0, at_ms: now_ms() - 2_000 },
+                    GuardEntry {
+                        action: "warn".into(),
+                        pct: 98.0,
+                        at_ms: now_ms() - 2_000,
+                    },
                 ),
             ]),
         };
@@ -1014,7 +1014,10 @@ mod tests {
         log_action_at(&dir, now_ms(), "resume", "ses_x", "zai-coding-plan", 10.0);
         let log = read_log_at(&dir.join("guard.log"), 5);
         assert_eq!(log.len(), 2);
-        assert_eq!((log[0].1.as_str(), log[0].3.as_str()), ("warn", "zai-coding-plan"));
+        assert_eq!(
+            (log[0].1.as_str(), log[0].3.as_str()),
+            ("warn", "zai-coding-plan")
+        );
         assert_eq!(log[1].1, "resume");
         assert_eq!(read_log_at(&dir.join("guard.log"), 1).len(), 1);
 
@@ -1077,9 +1080,11 @@ mod tests {
         let report = act(&mut state, &ep, &cfg, &snapshots).unwrap();
         assert!(report.resumed.is_empty());
         assert_eq!(hits(&mock, "post /api/session/ses_1/synthetic"), 0);
-        assert!(state
-            .entries
-            .contains_key(&format!("ses_1|zai-coding-plan|5h|{resets}")));
+        assert!(
+            state
+                .entries
+                .contains_key(&format!("ses_1|zai-coding-plan|5h|{resets}"))
+        );
         assert_eq!(hits(&mock, "post /api/session/ses_2/synthetic"), 1);
     }
 
@@ -1108,7 +1113,10 @@ mod tests {
             .find(|r| r.contains("post /api/session/ses_1/synthetic"))
             .unwrap();
         // The request log is lowercased.
-        assert!(sent.contains("back online for glm — you may continue"), "{sent}");
+        assert!(
+            sent.contains("back online for glm — you may continue"),
+            "{sent}"
+        );
     }
 
     #[test]
@@ -1193,7 +1201,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_level_touches_no_history() {        let mock = mock();
+    fn an_unknown_level_touches_no_history() {
+        let mock = mock();
         let cfg = Config::default();
         let mut state = GuardState {
             schema: SCHEMA,

@@ -12,13 +12,13 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use mdrv_oc as oc;
 
 use super::util::{
-    ask_yes, export_stem_of, file_label, fmt_date, fmt_size, open_db, print_details_human,
-    print_session_human, prompt_line, Output,
+    Output, ask_yes, export_stem_of, file_label, fmt_date, fmt_size, open_db, print_details_human,
+    print_session_human, prompt_line,
 };
 
 // ---------------------------------------------------------------------------
