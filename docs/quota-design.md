@@ -532,6 +532,11 @@ Runs on every daemon tick (20 s) when `quota.guard.enabled` (default on);
    (action `route` in guard.json; a routed cycle is never warned about
    the same window). The agent is told where it now runs via the
    `[quota.format] route` text — `{target}` holds the target model.
+   A rule with `session = "ses_…"` or `title = "text"` is scoped to
+   that session (id exact, title substring) and is tried before the
+   global rules; a target whose provider already reads warn/stop is
+   skipped (no reading counts as healthy), so chains are just more
+   rules and a fully busy set falls through to the plain warning.
 10. Resume (shipped the same day): when a provider reads `ok`, all its
     warn/stop history clears; a session with a `stop` entry gets one
     "quota is back" (`[quota.format] resume` or the built-in). With

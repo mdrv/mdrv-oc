@@ -158,7 +158,7 @@ fn act(
             // provider at this level, move the session before any
             // warning — the route message says where it now runs. A
             // routed (or stopped) cycle is never warned again.
-            if let Some(rule) = route_for(cfg, &snap.provider, snap.level) {
+            if let Some(rule) = route_for(cfg, session, &snap.provider, snap.level, snapshots) {
                 let route_key = dedupe_key(session, &snap.provider, &window);
                 let routed = state
                     .entries
@@ -499,16 +499,39 @@ fn read_log_at(path: &Path, n: usize) -> Vec<(String, String, String, String, St
         .collect()
 }
 
-/// The first `[[quota.routes]]` rule matching this provider at this
-/// level. `warn` routes also fire once the provider reaches stop.
-fn route_for<'a>(cfg: &'a Config, provider: &str, level: Level) -> Option<&'a RouteRule> {
-    cfg.quota.routes.iter().find(|rule| {
+/// The route for this session on this provider at this level. Rules for
+/// this session (`session` / `title`) are tried before the global ones,
+/// file order within each group; `warn` routes also fire at stop. A
+/// target whose provider already reads warn or stop is skipped — one
+/// with no reading counts as healthy — so a chain `zai → zaleris →
+/// openkodo` is three rules that walk themselves.
+fn route_for<'a>(
+    cfg: &'a Config,
+    session: &ServerSession,
+    provider: &str,
+    level: Level,
+    snapshots: &[QuotaSnapshot],
+) -> Option<&'a RouteRule> {
+    let fires = |rule: &RouteRule| {
         rule.from == provider
             && match rule.at {
                 RouteAt::Warn => level >= Level::Warn,
                 RouteAt::Stop => level == Level::Stop,
             }
-    })
+            && rule.matches_session(&session.id, session.title.as_deref())
+    };
+    let healthy = |rule: &RouteRule| {
+        rule.target().is_some_and(|(to, _)| {
+            snapshots
+                .iter()
+                .find(|s| s.provider == to)
+                .is_none_or(|s| matches!(s.level, Level::Ok | Level::Unknown))
+        })
+    };
+    let mut candidates: Vec<&RouteRule> = cfg.quota.routes.iter().filter(|r| fires(r)).collect();
+    // Stable sort: the scoped rules move to the front, file order kept.
+    candidates.sort_by_key(|rule| !rule.scoped());
+    candidates.into_iter().find(|rule| healthy(rule))
 }
 
 /// One dedupe entry per (session, provider, window, reset): the reset
@@ -1128,6 +1151,8 @@ mod tests {
             from: "zai-coding-plan".into(),
             at: RouteAt::Warn,
             model: "zaleris/deepseek-v4.1-flash-1214".into(),
+            session: None,
+            title: None,
         }];
         let mut state = GuardState::default();
         // 97.5 % is warn — a warn-level route fires already.
@@ -1174,6 +1199,8 @@ mod tests {
             from: "zai-coding-plan".into(),
             at: RouteAt::Stop,
             model: "zaleris/deepseek-v4.1-flash-1214".into(),
+            session: None,
+            title: None,
         }];
         let mut state = GuardState::default();
         let snapshots = vec![snap(97.5)];
@@ -1193,11 +1220,172 @@ mod tests {
             from: "zai-coding-plan".into(),
             at: RouteAt::Warn,
             model: "zaleris/m2".into(),
+            session: None,
+            title: None,
         }];
         let mut state = GuardState::default();
         let snapshots = vec![snap(97.5)];
         act(&mut state, &ep, &cfg, &snapshots).unwrap();
         assert_eq!(hits(&mock, "post /api/session/ses_3/model"), 0);
+    }
+
+    /// A reading for another provider, same shape as `snap`.
+    fn reading(provider: &str, label: &str, pct: f64) -> QuotaSnapshot {
+        let mut s = QuotaSnapshot::empty(provider, label);
+        s.windows = vec![WindowStat {
+            name: "daily".into(),
+            used_pct: pct,
+            used: None,
+            limit: None,
+            unit: None,
+            resets_at_ms: Some(1_798_675_200_000),
+            primary: true,
+            level: Level::Unknown,
+        }];
+        s.fetched_at_ms = Some(now_ms());
+        s.classify(
+            &crate::config::Thresholds {
+                warn_pct: 97.0,
+                stop_pct: 99.0,
+            },
+            300,
+            now_ms(),
+        );
+        s
+    }
+
+    /// The provider a session's model was switched to, from the mock's log.
+    fn switched_to(mock: &MockServer, session: &str) -> Option<String> {
+        let needle = format!("post /api/session/{session}/model");
+        let req = mock.requests().into_iter().find(|r| r.contains(&needle))?;
+        let start = req.find("\"providerid\":\"")? + "\"providerid\":\"".len();
+        Some(req[start..].split('"').next().unwrap_or("").to_owned())
+    }
+
+    #[test]
+    fn a_session_rule_beats_the_global_one() {
+        let mock = mock();
+        let ep = ep(&mock);
+        let mut cfg = Config::default();
+        cfg.quota.routes = vec![
+            RouteRule {
+                from: "zai-coding-plan".into(),
+                at: RouteAt::Warn,
+                model: "openkodo/m1".into(),
+                session: None,
+                title: None,
+            },
+            RouteRule {
+                from: "zai-coding-plan".into(),
+                at: RouteAt::Warn,
+                model: "zaleris/m2".into(),
+                session: None,
+                title: Some("dev".into()),
+            },
+        ];
+        let mut state = GuardState::default();
+        let snapshots = vec![snap(97.5)];
+        let report = act(&mut state, &ep, &cfg, &snapshots).unwrap();
+        assert_eq!(report.routed.len(), 2);
+        // ses_1 is "dev": its own rule wins. ses_2 is "sub": the global one.
+        assert_eq!(switched_to(&mock, "ses_1").as_deref(), Some("zaleris"));
+        assert_eq!(switched_to(&mock, "ses_2").as_deref(), Some("openkodo"));
+    }
+
+    #[test]
+    fn a_session_rule_by_id_applies_only_there() {
+        let mock = mock();
+        let ep = ep(&mock);
+        let mut cfg = Config::default();
+        cfg.quota.routes = vec![RouteRule {
+            from: "zai-coding-plan".into(),
+            at: RouteAt::Warn,
+            model: "zaleris/m2".into(),
+            session: Some("ses_2".into()),
+            title: None,
+        }];
+        let mut state = GuardState::default();
+        let snapshots = vec![snap(97.5)];
+        let report = act(&mut state, &ep, &cfg, &snapshots).unwrap();
+        assert_eq!(report.routed.len(), 1);
+        assert_eq!(switched_to(&mock, "ses_1"), None);
+        assert_eq!(switched_to(&mock, "ses_2").as_deref(), Some("zaleris"));
+    }
+
+    #[test]
+    fn a_route_skips_a_target_that_already_reads_warn() {
+        let first = mock();
+        let ep1 = ep(&first);
+        let mut cfg = Config::default();
+        cfg.quota.routes = vec![
+            RouteRule {
+                from: "zai-coding-plan".into(),
+                at: RouteAt::Warn,
+                model: "zaleris/m2".into(),
+                session: None,
+                title: None,
+            },
+            RouteRule {
+                from: "zai-coding-plan".into(),
+                at: RouteAt::Warn,
+                model: "openkodo/m1".into(),
+                session: None,
+                title: None,
+            },
+        ];
+        // Zaleris reads warn too: the chain walks on to the next rule.
+        let mut state = GuardState::default();
+        let snapshots = vec![snap(97.5), reading("zaleris", "Zaleris", 97.5)];
+        let report = act(&mut state, &ep1, &cfg, &snapshots).unwrap();
+        assert_eq!(report.routed.len(), 2);
+        assert_eq!(switched_to(&first, "ses_1").as_deref(), Some("openkodo"));
+        // Every target busy: no route, and the plain warning goes out.
+        let mock2 = mock();
+        let ep2 = ep(&mock2);
+        let mut state = GuardState::default();
+        let snapshots = vec![
+            snap(97.5),
+            reading("zaleris", "Zaleris", 97.5),
+            reading("openkodo", "Kodo", 98.0),
+        ];
+        let report = act(&mut state, &ep2, &cfg, &snapshots).unwrap();
+        assert!(report.routed.is_empty());
+        assert_eq!(hits(&mock2, "post /api/session/ses_1/synthetic"), 1);
+        assert_eq!(hits(&mock2, "post /api/session/ses_1/model"), 0);
+    }
+
+    #[test]
+    fn a_chain_walks_rule_by_rule() {
+        let mock = mock();
+        let ep = ep(&mock);
+        let mut cfg = Config::default();
+        cfg.quota.routes = vec![
+            RouteRule {
+                from: "zai-coding-plan".into(),
+                at: RouteAt::Warn,
+                model: "zaleris/m2".into(),
+                session: None,
+                title: None,
+            },
+            RouteRule {
+                from: "zaleris".into(),
+                at: RouteAt::Warn,
+                model: "openkodo/m1".into(),
+                session: None,
+                title: None,
+            },
+        ];
+        let sessions = server::sessions(&ep, 100).unwrap();
+        let ses_1 = sessions.iter().find(|s| s.id == "ses_1").unwrap();
+        let snapshots = vec![snap(97.5), reading("zaleris", "Zaleris", 97.5)];
+        // zai at warn, zaleris busy too: no healthy target.
+        assert!(route_for(&cfg, ses_1, "zai-coding-plan", Level::Warn, &snapshots).is_none());
+        // The session now runs zaleris, which just crossed warn: on to
+        // openkodo (no reading counts as healthy).
+        let next = route_for(&cfg, ses_1, "zaleris", Level::Warn, &snapshots).unwrap();
+        assert_eq!(next.model, "openkodo/m1");
+        // Below warn nothing fires.
+        assert!(route_for(&cfg, ses_1, "zaleris", Level::Ok, &snapshots).is_none());
     }
 
     #[test]

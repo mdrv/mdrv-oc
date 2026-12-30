@@ -126,10 +126,19 @@ impl QuotaConfig {
 /// from = "zai-coding-plan"          # canonical id or alias
 /// at = "warn"                       # "warn" (default) or "stop"
 /// model = "zaleris/deepseek-v4.1-flash-1214"  # target PROVIDER/MODEL
+///
+/// # Just one session (by id, or by a piece of its title) — tried
+/// # before the global rules, and only for that session:
+/// [[quota.routes]]
+/// from = "zai-coding-plan"
+/// title = "mdrv-oc"                 # or session = "ses_…"
+/// model = "openkodo/deepseek-v4.1-flash-1017"
 /// ```
 ///
 /// The guard switches the session's model (`POST /api/session/{id}/model`)
-/// once per window cycle and tells the agent where it now runs.
+/// once per window cycle and tells the agent where it now runs. A target
+/// whose provider already reads warn or stop is skipped, so a chain
+/// `zai → zaleris → openkodo` is three rules and walks itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteRule {
@@ -140,6 +149,12 @@ pub struct RouteRule {
     pub at: RouteAt,
     /// Target model as `PROVIDER/MODEL`.
     pub model: String,
+    /// Only for the session with this id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Only for sessions whose title contains this text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// The threshold a route fires at.
@@ -163,6 +178,22 @@ impl RouteRule {
             return None;
         }
         Some((provider.to_owned(), model.to_owned()))
+    }
+
+    /// True for a rule that names a session (`session` or `title`).
+    pub fn scoped(&self) -> bool {
+        self.session.is_some() || self.title.is_some()
+    }
+
+    /// Whether this rule is for this session. Global rules are for every
+    /// session; a scoped one needs the id to match exactly, or the title
+    /// to contain the rule's text.
+    pub fn matches_session(&self, id: &str, title: Option<&str>) -> bool {
+        match (&self.session, &self.title) {
+            (Some(wanted), _) => wanted == id,
+            (None, Some(needle)) => title.is_some_and(|t| t.contains(needle.as_str())),
+            (None, None) => true,
+        }
     }
 }
 
@@ -340,6 +371,38 @@ impl Config {
                 return Err(config_error(
                     path,
                     &format!("quota.commands.{id}.command must name a program"),
+                ));
+            }
+        }
+        for (i, rule) in q.routes.iter().enumerate() {
+            let section = format!("quota.routes[{i}]");
+            if rule.from.trim().is_empty() {
+                return Err(config_error(
+                    path,
+                    &format!("{section}: from must name a provider"),
+                ));
+            }
+            if rule.target().is_none() {
+                return Err(config_error(
+                    path,
+                    &format!(
+                        "{section}: model must be PROVIDER/MODEL, got {:?}",
+                        rule.model
+                    ),
+                ));
+            }
+            if rule.session.is_some() && rule.title.is_some() {
+                return Err(config_error(
+                    path,
+                    &format!("{section}: a route matches either session or title, not both"),
+                ));
+            }
+            if rule.session.as_deref().is_some_and(str::is_empty)
+                || rule.title.as_deref().is_some_and(str::is_empty)
+            {
+                return Err(config_error(
+                    path,
+                    &format!("{section}: session and title must not be empty"),
                 ));
             }
         }
@@ -757,5 +820,26 @@ interval_secs = 300
         );
         let json = serde_json::to_value(&cfg).unwrap();
         assert_eq!(json["quota"]["warn_pct"], 97.0);
+    }
+
+    #[test]
+    fn route_rules_are_validated() {
+        let path = Path::new("/nowhere/mdrv-oc/config.toml");
+        let parse = |routes: &str| {
+            Config::parse(&format!("[[quota.routes]]\n{routes}"), path).map_err(|e| e.to_string())
+        };
+        assert!(parse("from = \"zai\"\nmodel = \"zaleris/m\"\ntitle = \"dev\"").is_ok());
+        let err = parse("from = \"zai\"\nmodel = \"no-slash\"").unwrap_err();
+        assert!(
+            err.contains("model must be PROVIDER/MODEL, got \"no-slash\""),
+            "{err}"
+        );
+        let err = parse("from = \"\"\nmodel = \"a/b\"").unwrap_err();
+        assert!(err.contains("from must name a provider"), "{err}");
+        let err = parse("from = \"zai\"\nmodel = \"a/b\"\nsession = \"ses_1\"\ntitle = \"dev\"")
+            .unwrap_err();
+        assert!(err.contains("either session or title, not both"), "{err}");
+        let err = parse("from = \"zai\"\nmodel = \"a/b\"\ntitle = \"\"").unwrap_err();
+        assert!(err.contains("must not be empty"), "{err}");
     }
 }

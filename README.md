@@ -313,11 +313,21 @@ mdrv-oc config set quota.guard.hold_scheduled false   # deliver into a dead quot
 from = "zai-coding-plan" # canonical id or alias
 at = "warn" # "warn" (default) or "stop"
 model = "zaleris/deepseek-v4.1-flash-1214" # target PROVIDER/MODEL
+
+# A rule for one session only (by id, or by a piece of its title). Those
+# are tried before the global rules and never touch another session.
+[[quota.routes]]
+from = "zai-coding-plan"
+title = "mdrv-oc"
+model = "openkodo/deepseek-v4.1-flash-1017"
 ```
 
 A routed session's model is switched (`POST /api/session/{id}/model`) once
 per window cycle and the agent is told where it now runs
-(`[quota.format] route` template, `{target}` holds the target model).
+(`[quota.format] route` template, `{target}` holds the target model). A
+target whose provider already reads warn or stop is skipped, so a chain
+is just more rules: `zai → zaleris`, then `zaleris → openkodo`. When every
+target is busy the session gets the plain warning instead.
 
 The warn/stop texts come from the `[quota.format]` templates and are
 per-provider overridable together with the thresholds — warn at 90 %,
