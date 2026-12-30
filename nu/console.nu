@@ -1,15 +1,24 @@
 #!/usr/bin/env nu
 # mdrv-oc prompt-queue console on the Nushell TUI.
 #
-#   nu console.nu              # open the console
-#   nu console.nu | get selected?.id   # take the picked prompt's id instead
+#   mdrv-oc tui                # open the console (the binary embeds this script)
+#   mdrv-oc tui extract        # write the script out to customize it
+#   nu console.nu | get selected?.id   # run a copy directly, take the picked id
 #
 # Keys: arrows/hjkl move · d cancel · f fire now · / filter ·
 #       r refresh · Enter return the selected row · q quit.
 #
-# Requires Nushell 0.117 or newer (the `tui` command family). Every action
-# is a plain `mdrv-oc` CLI call, so `mdrv-oc` must be on PATH; the daemon
-# keeps running independently and picks up whatever the console changes.
+# Requires Nushell 0.117 or newer (the `tui` command family). Every action is
+# a plain `mdrv-oc` CLI call — `mdrv-oc tui` exports $MDRV_OC_BIN pointing at
+# its own executable, while a bare `nu console.nu` falls back to PATH. The
+# daemon keeps running independently and picks up whatever the console changes.
+
+# The `mdrv-oc` binary the actions call (see the header). Flags are passed
+# as quoted strings — an unquoted `--json` would be parsed as a flag of this
+# wrapper itself instead of riding through to the external command.
+def cli [...rest] {
+    run-external ($env.MDRV_OC_BIN? | default "mdrv-oc") ...$rest
+}
 
 # The whole queue as one table: pending first (in due order), then the
 # most recent finished prompts. `text` rides along in every row so the
@@ -17,7 +26,7 @@
 # and `prompt` is its first line for the table (the payload's `title` is
 # the session's title, which repeats across rows of the same session).
 export def rows [] {
-    let data = (^mdrv-oc session prompt list --json | from json)
+    let data = (cli session prompt list "--json" | from json)
     let pending = ($data.pending | each {|r|
         {
             state: "pending",
@@ -51,14 +60,14 @@ export def rows [] {
 # draw over the screen) while failures still surface on the status bar.
 # `job` carries the full id — the visible `id` column is a short prefix.
 export def cancel [state] {
-    ^mdrv-oc session prompt cancel $state.selected.job | ignore
+    cli session prompt cancel $state.selected.job | ignore
     rows
 }
 
 # Move the highlighted prompt one second into the future — the daemon
 # delivers it on its next tick. Works on pending and finished prompts.
 export def fire-now [state] {
-    ^mdrv-oc session prompt edit $state.selected.job --in 1s | ignore
+    cli session prompt edit $state.selected.job "--in" 1s | ignore
     rows
 }
 
@@ -72,7 +81,7 @@ export def nudge [state, minutes: int] {
         | into datetime
         | date to-timezone local)
     let at = (($due + ($minutes * 1min)) | format date '%Y-%m-%d %H:%M')
-    ^mdrv-oc session prompt edit $row.job --at $at | ignore
+    cli session prompt edit $row.job "--at" $at | ignore
     rows
 }
 
@@ -86,7 +95,7 @@ export def edit-text [state] {
     let tmp = (mktemp)
     $row.text | save -f $tmp
     run-external $editor $tmp
-    ^mdrv-oc session prompt edit $row.job --file $tmp | ignore
+    cli session prompt edit $row.job "--file" $tmp | ignore
     rm $tmp
     rows
 }
@@ -98,7 +107,7 @@ export def edit-text [state] {
 # itself degrades to a short note instead of breaking the console.
 export def quota-line [] {
     let out = (try {
-        ^mdrv-oc quota status --offline --format line | complete
+        cli quota status "--offline" "--format" line | complete
     } catch { {exit_code: -1, stdout: ""} })
     let text = ($out.stdout | lines | str join " · " | str trim)
     if ($text | is-empty) {

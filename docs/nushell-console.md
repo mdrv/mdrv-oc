@@ -8,16 +8,30 @@ or copy into your own config.
 ## Requirements
 
 - Nushell **0.117 or newer** (`tui` builders, `tui run`, `tui debug`).
-- `mdrv-oc` on `PATH` — every action is a plain CLI call, so the console and
-  the daemon stay independent: the daemon delivers whatever the console
-  schedules, changed live or hours ago.
+- `mdrv-oc tui` needs nothing else: the script is embedded in the binary and
+  is handed to `nu` with `$env.MDRV_OC_BIN` pointing at the opening binary,
+  so every action calls exactly the program that started the console.
+- Running a copy directly (`nu console.nu` from a checkout or an extraction)
+  additionally needs `mdrv-oc` on `PATH` — every action is a plain CLI call
+  (through `$env.MDRV_OC_BIN` when set, PATH otherwise); the daemon keeps
+  running independently and picks up whatever the console changes.
 
 ## Run it
 
 ```nu
-nu nu/console.nu                # open the console
-nu nu/console.nu | get selected?.id   # …or take the picked prompt's id
+mdrv-oc tui                     # open the console (script embedded in the binary)
+mdrv-oc tui extract             # write the script out to customize it
+mdrv-oc tui extract ~/mine.nu   # …or somewhere else (--force overwrites)
+nu nu/console.nu | get selected?.id   # from a checkout: take the picked id
 ```
+
+`mdrv-oc tui` prefers a customized copy: it checks `$MDRV_OC_CONSOLE`, then
+`<config>/mdrv-oc/console.nu` (that is `~/.config/mdrv-oc/console.nu` by
+default), and falls back to the embedded script, which it writes to
+`~/.cache/mdrv-oc/console.nu` on its way out — handy for `use`-ing it in the
+headless checks below without a checkout. `$MDRV_OC_NU_BIN` overrides which
+`nu` is launched, and extraction refuses to clobber an existing file unless
+`--force`, since the copy may hold hand edits.
 
 ```
 arrows / hjkl      move            d          cancel
@@ -48,8 +62,13 @@ console stays open.
   field names the project the session will be created in), so the session
   column is blank for them — cancelling, retiming, and firing still work.
 - **Actions** are `session prompt cancel` and `session prompt edit`, bound
-  with `tui bind`. Hooks silence the CLI's stdout (printing would draw over
-  the screen) and return the fresh rows, which redraws the table in place.
+  with `tui bind`. Every CLI call goes through a small `cli` wrapper
+  (`run-external $env.MDRV_OC_BIN …`, falling back to PATH) so actions never
+  hit a different `mdrv-oc` than the one that opened the console. Flags are
+  quoted strings there (`"--json"`): unquoted, Nushell would parse them as
+  flags of the wrapper itself. Hooks silence the CLI's stdout (printing
+  would draw over the screen) and return the fresh rows, which redraws the
+  table in place.
 - **Editing** reuses the same CLI: `e` writes the row's `text` to a temp
   file, runs `$env.VISUAL`/`$env.EDITOR` on it (`run-external`), and saves
   with `edit --file`; `+`/`-` recompute the absolute due time from the row's

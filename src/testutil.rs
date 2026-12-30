@@ -60,9 +60,7 @@ impl MockServer {
                         route.is_empty()
                             || route
                                 .split_once(' ')
-                                .is_some_and(|(m, p)| {
-                                    m.eq_ignore_ascii_case(method) && p == path
-                                })
+                                .is_some_and(|(m, p)| m.eq_ignore_ascii_case(method) && p == path)
                     })
                     .map(|(_, s, b)| (s.clone(), b.clone()))
                     .unwrap_or(("404 Not Found".to_owned(), "{}".to_owned()));
@@ -106,7 +104,9 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
         }
         buf.extend_from_slice(&chunk[..n]);
         let text = String::from_utf8_lossy(&buf);
-        let Some(head_end) = text.find("\r\n\r\n") else { continue };
+        let Some(head_end) = text.find("\r\n\r\n") else {
+            continue;
+        };
         let want = text
             .lines()
             .find_map(|l| {
@@ -121,4 +121,13 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
             return text.to_lowercase();
         }
     }
+}
+
+/// Mark a file executable (tests that fake a `nu` binary).
+#[cfg(unix)]
+pub fn make_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
 }

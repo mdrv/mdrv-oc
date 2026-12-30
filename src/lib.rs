@@ -17,6 +17,7 @@
 //   config.rs   — mdrv-oc's own TOML config, read and edited in place.
 //   http.rs     — the one HTTP client call everything else builds on.
 //   quota/      — LLM quota readings: provider specs, credentials, snapshots.
+//   tui.rs      — the Nushell console embedded for `mdrv-oc tui`.
 //   error.rs    — the narrow, typed error used by library internals.
 //
 // The CLI lives separately under `src/main.rs` + `src/cli.rs` and is a thin
@@ -37,6 +38,7 @@ pub mod schedule;
 pub mod server;
 pub mod session;
 pub mod transfer;
+pub mod tui;
 
 #[cfg(test)]
 mod testutil;

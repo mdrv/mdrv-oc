@@ -201,3 +201,13 @@ commands:
         completion:
           positionalany:
             - ["$(mdrv-oc __complete configkeys)"]
+  - name: tui
+    description: Open the prompt-queue console (embedded Nushell script, needs nu 0.117+)
+    commands:
+      - name: extract
+        description: Write the embedded console script out for customizing
+        flags:
+          --force: Overwrite an existing file
+        completion:
+          positional:
+            - ["$files([.nu])"]

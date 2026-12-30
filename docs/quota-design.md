@@ -556,6 +556,12 @@ label fed by `quota status --offline --format line`, degraded to
 `(exit …)`-quits-the-shell trap recorded in docs/nushell-console.md).
 `specs/mdrv-oc.yaml` gained the `quota` and `config` subtrees.
 
+The console is now embedded (2026-12-30, later the same day): `mdrv-oc tui`
+runs `nu/console.nu` via `include_str!`, `tui extract` writes it out for
+customizing, a copy at `<config>/mdrv-oc/console.nu` or `$MDRV_OC_CONSOLE`
+replaces the embedded one, and runs export `$MDRV_OC_BIN` so the console's
+actions call the binary that opened it.
+
 ### 6.9 Code layout
 
 ```

@@ -23,7 +23,7 @@ use crate::commands::{
     cmd_prompt_edit, cmd_prompt_list, cmd_quota_check, cmd_quota_list, cmd_quota_status,
     cmd_quota_test, cmd_session_export, cmd_session_import, cmd_session_inspect, cmd_session_list,
     cmd_session_list_server, cmd_session_move, cmd_session_prompt, cmd_session_show,
-    cmd_session_sync, first_line, open_db,
+    cmd_session_sync, cmd_tui, cmd_tui_extract, first_line, open_db,
 };
 
 // ---------------------------------------------------------------------------
@@ -113,6 +113,30 @@ pub enum Command {
         /// Fire due prompts once and exit (no watch loop).
         #[arg(long)]
         once: bool,
+    },
+
+    /// Open the prompt-queue console — the Nushell script embedded in this
+    /// binary (needs `nu` 0.117+ on PATH).
+    ///
+    /// A customized copy at <config>/mdrv-oc/console.nu (or the path in
+    /// $MDRV_OC_CONSOLE) replaces the embedded one; `tui extract` writes one
+    /// out. The console's actions call this exact binary via $MDRV_OC_BIN.
+    Tui {
+        #[command(subcommand)]
+        cmd: Option<TuiCommand>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TuiCommand {
+    /// Write the embedded console script out for customizing.
+    Extract {
+        /// Where to write it (default: ./console.nu).
+        path: Option<PathBuf>,
+
+        /// Overwrite an existing file.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -786,6 +810,10 @@ pub fn run(cli: Cli) -> Result<()> {
         },
         Command::Complete { what } => cmd_complete(cli.db.as_deref(), &what)?,
         Command::Daemon { once } => cmd_daemon(once)?,
+        Command::Tui { cmd } => match cmd {
+            None => exit_with(cmd_tui(None)?),
+            Some(TuiCommand::Extract { path, force }) => cmd_tui_extract(path, force)?,
+        },
     }
     Ok(())
 }
