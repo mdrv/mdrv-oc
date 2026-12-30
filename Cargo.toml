@@ -18,7 +18,7 @@ rust-version = "1.89"
 authors = ["Umar Alfarouk <medrivia@gmail.com>"]
 license = "MIT"
 description = "Inspect and manipulate the OpenCode SQLite database (sessions, projects)"
-homepage = "https://github.com/mdrv/mdrv-oc"
+
 repository = "https://github.com/mdrv/mdrv-oc"
 readme = "README.md"
 keywords = ["opencode", "sqlite", "cli", "database", "session"]

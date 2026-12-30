@@ -378,7 +378,7 @@ impl Store {
             return None;
         }
         let gain = last.pct - first.pct;
-        (gain > 0.0).then(|| gain / (gap_ms as f64 / 3_600_000.0))
+        (gain > 0.0).then_some(gain / (gap_ms as f64 / 3_600_000.0))
     }
 
     /// Run `f` with the store loaded and locked, saving what it leaves. The
