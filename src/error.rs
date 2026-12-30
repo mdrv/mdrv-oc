@@ -49,6 +49,10 @@ pub enum Error {
     /// A wrapped `opencode` child process (`export`/`import`) exited non-zero.
     /// `detail` carries the child's captured stderr/stdout for display.
     External { cmd: String, detail: String },
+
+    /// `mdrv-oc`'s own configuration could not be read or is invalid: `path`
+    /// names the file, `detail` the parse or schema problem.
+    Config { path: String, detail: String },
 }
 
 impl fmt::Display for Error {
@@ -81,6 +85,7 @@ impl fmt::Display for Error {
                 }
                 Ok(())
             }
+            Error::Config { path, detail } => write!(f, "{path}: {detail}"),
         }
     }
 }

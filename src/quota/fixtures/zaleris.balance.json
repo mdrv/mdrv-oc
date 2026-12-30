@@ -1,0 +1,20 @@
+{
+	"account_id": 1000000,
+	"tier": "ultra",
+	"tier_label": "Ultra",
+	"plan_period_key": "2026-12-30",
+	"plan_daily_micro": 6000000000,
+	"plan_used_micro": 0,
+	"plan_remaining_micro": 6000000000,
+	"exchanged_balance_micro": 0,
+	"total_available_micro": 6000000000,
+	"plan_daily": "6000",
+	"plan_used": "0",
+	"plan_remaining": "6000",
+	"exchanged_balance": "0",
+	"total_available": "6000",
+	"rpm_limit": 30,
+	"concurrency_limit": 16,
+	"resets_at": "2026-12-31T00:00:00+00:00",
+	"alt_suspended": false
+}

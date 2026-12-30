@@ -12,6 +12,11 @@
 //   session.rs  — read sessions, resolve a selector, rewrite a session dir.
 //   project.rs  — read projects, infer the project_id for a directory.
 //   transfer.rs — bulk session export/import by driving the `opencode` CLI.
+//   schedule.rs — the prompt schedule (queue on disk, locking, time parsing).
+//   server.rs   — talk to a running `opencode serve` instance.
+//   config.rs   — mdrv-oc's own TOML config, read and edited in place.
+//   http.rs     — the one HTTP client call everything else builds on.
+//   quota/      — LLM quota readings: provider specs, credentials, snapshots.
 //   error.rs    — the narrow, typed error used by library internals.
 //
 // The CLI lives separately under `src/main.rs` + `src/cli.rs` and is a thin
@@ -20,15 +25,21 @@
 
 #![doc = include_str!("../README.md")]
 
+pub mod config;
 pub mod db;
 pub mod error;
+pub mod http;
 pub mod model;
 pub mod pathutil;
 pub mod project;
+pub mod quota;
 pub mod schedule;
 pub mod server;
 pub mod session;
 pub mod transfer;
+
+#[cfg(test)]
+mod testutil;
 
 // Convenience re-exports — the types most callers reach for first. This is the
 // Rust equivalent of a barrel file (`index.ts`).

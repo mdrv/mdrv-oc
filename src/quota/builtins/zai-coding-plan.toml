@@ -1,0 +1,67 @@
+# Z.AI coding plan — quota for GLM models.
+#
+#   GET https://api.z.ai/api/monitor/usage/quota/limit
+#   Authorization: <raw key>            (no "Bearer" prefix)
+#
+# The response wraps its numbers in a 200 envelope: `code` is the real
+# status and `msg` the message, so `success`/`error_message` read those.
+# `percentage` is the share of a window already *used*.
+#
+# Plans differ in which windows they report: lite answers a TOKENS_LIMIT
+# entry for a 5-hour window; other plans answer CREDIT_LIMIT entries (unit 3
+# = 5 hours, unit 6 = weekly) with a credit allowance instead. Both shapes
+# are declared under the same window names — the first that matches wins.
+#
+# TOML rule: every plain key comes before the first [table] header.
+id = "zai-coding-plan"
+label = "GLM"
+aliases = ["zai"]
+interval_secs = 300
+error_message = "msg"
+plan = "data.level"
+
+[request]
+url = "https://api.z.ai/api/monitor/usage/quota/limit"
+timeout_secs = 20
+
+[auth]
+header = "Authorization"
+format = "{key}"
+
+# OpenCode's credential store / config first, then the environment.
+[[credentials]]
+opencode = "zai-coding-plan"
+
+[[credentials]]
+env = "ZHIPU_API_KEY"
+
+[success]
+path = "code"
+equals = 200
+
+# -- 5-hour window ----------------------------------------------------------
+[[windows]]
+name = "5h"
+base = { path = "data.limits", where = { type = "TOKENS_LIMIT" } }
+used_pct = "percentage"
+resets_at = "nextResetTime"
+primary = true
+
+[[windows]]
+name = "5h"
+base = { path = "data.limits", where = { type = "CREDIT_LIMIT", unit = 3 } }
+used_pct = "percentage"
+used = "currentValue"
+limit = "usage"
+unit = "credits"
+resets_at = "nextResetTime"
+
+# -- weekly window (credit plans only) --------------------------------------
+[[windows]]
+name = "7d"
+base = { path = "data.limits", where = { type = "CREDIT_LIMIT", unit = 6 } }
+used_pct = "percentage"
+used = "currentValue"
+limit = "usage"
+unit = "credits"
+resets_at = "nextResetTime"

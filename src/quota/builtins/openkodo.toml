@@ -1,0 +1,68 @@
+# OpenKodo — subscription meters, made for quota plugins.
+#
+#   GET https://api.openkodo.ai/api/plugin/usage
+#   Authorization: Bearer ok_live_...
+#
+# Three shares of 0–100 (`*_used_pct`), each with its own reset. The
+# `*_micros` fields are plan credits in micro-units (1,000,000 = $1 of plan
+# allowance); `scale` turns them into whole credits for display. The server
+# caches the answer for 10 s and allows 60 requests/min, then answers 429
+# with `Retry-After` — `interval_secs` stays well below that. 402 means the
+# credit balance is exhausted. Unknown fields may appear: ignore them.
+# https://openkodo.ai/docs/api#subscription-usage-for-quota-plugins
+#
+# TOML rule: every plain key comes before the first [table] header.
+id = "openkodo"
+label = "Kodo"
+aliases = ["kodo"]
+interval_secs = 60
+error_message = "error.message"
+plan = "plan"
+
+[request]
+url = "https://api.openkodo.ai/api/plugin/usage"
+timeout_secs = 20
+
+[auth]
+header = "Authorization"
+format = "Bearer {key}"
+
+[[credentials]]
+opencode = "openkodo"
+
+[[credentials]]
+env = "OPENKODO_API_KEY"
+
+[[exhausted]]
+http_status = 402
+
+[[exhausted]]
+path = "error.code"
+equals = "insufficient_credits"
+
+# The 5-hour window fills first; it drives the one-line badge and the guard.
+[[windows]]
+name = "5h"
+used_pct = "window_5h_used_pct"
+used = "cost_5h_micros"
+limit = "credits_per_5h_micros"
+scale = 0.000001
+unit = "credits"
+resets_at = { path = "resets_5h_at", unit = "iso8601" }
+primary = true
+
+[[windows]]
+name = "7d"
+used_pct = "window_7d_used_pct"
+used = "cost_7d_micros"
+limit = "credits_per_week_micros"
+scale = 0.000001
+unit = "credits"
+resets_at = { path = "resets_7d_at", unit = "iso8601" }
+
+# A plan's share is not a dollar balance when several models are used; see
+# the docs. Shown for orientation only.
+[[windows]]
+name = "plan"
+used_pct = "plan_used_pct"
+resets_at = { path = "period_end", unit = "iso8601" }

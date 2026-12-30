@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 
 use crate::{Error, Result};
 
@@ -72,7 +72,7 @@ impl Db {
     }
 
     /// Compute the default DB path without opening it.
-    fn default_path() -> Result<PathBuf> {
+    pub fn default_path() -> Result<PathBuf> {
         if let Some(override_path) = std::env::var_os("OPENCODE_DB") {
             // An explicit env override wins, verbatim.
             return Ok(PathBuf::from(override_path));

@@ -1,0 +1,48 @@
+# Zaleris — https://ai.zaleris.com/docs ("GET /v1/balance").
+#
+#   GET https://ai.zaleris.com/v1/balance
+#   Authorization: Bearer zl_...
+#
+# Coins are counted in micros (1 coin = 1 000 000 micros). The daily plan
+# pot resets at 00:00 UTC; exchanged coins never expire and are spent after
+# the plan's. "Used" is therefore the share of everything available:
+#
+#   100 * (1 - total_available / (plan_daily + exchanged))
+#
+# A 429 `insufficient_coins` means the quota is gone; other 429s are the
+# RPM or the upstream provider's limit and are only errors.
+#
+# TOML rule: every plain key comes before the first [table] header.
+id = "zaleris"
+label = "Zaleris"
+interval_secs = 300
+plan = "tier_label"
+error_message = "error.message"
+
+[request]
+url = "https://ai.zaleris.com/v1/balance"
+timeout_secs = 20
+
+[auth]
+header = "Authorization"
+format = "Bearer {key}"
+
+[[credentials]]
+opencode = "zaleris"
+
+[[credentials]]
+env = "ZALERIS_API_KEY"
+
+[[exhausted]]
+path = "error.code"
+equals = "insufficient_coins"
+
+[[windows]]
+name = "daily"
+used_pct = { expr = "100 * (1 - total / (plan + exchanged))", vars = { total = "total_available_micro", plan = "plan_daily_micro", exchanged = "exchanged_balance_micro" } }
+used = "plan_used_micro"
+limit = "plan_daily_micro"
+scale = 0.000001
+unit = "coins"
+resets_at = { path = "resets_at", unit = "iso8601" }
+primary = true

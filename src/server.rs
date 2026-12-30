@@ -270,6 +270,14 @@ pub fn prompt(ep: &Endpoint, session_id: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// `GET /api/…` on the default server, resolved the way the session commands
+/// do. Returns the envelope's `data` member when there is one, else the body.
+pub(crate) fn get_data(path: &str) -> Result<serde_json::Value> {
+    let ep = resolve_endpoint(None)?;
+    let value = request_json(&ep, "GET", path, None, None)?;
+    Ok(value.get("data").cloned().unwrap_or(value))
+}
+
 // ---------------------------------------------------------------------------
 // HTTP plumbing (ureq, rustls)
 // ---------------------------------------------------------------------------
@@ -418,11 +426,9 @@ mod tests {
         assert_eq!(reg.1.as_deref(), Some("pw"));
 
         // Missing file → None (not an error).
-        assert!(
-            read_registration_from(&dir.join("nowhere/service.json"))
-                .unwrap()
-                .is_none()
-        );
+        assert!(read_registration_from(&dir.join("nowhere/service.json"))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

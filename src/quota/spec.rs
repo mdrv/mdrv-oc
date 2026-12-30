@@ -1,0 +1,1184 @@
+// ===========================================================================
+// quota/spec.rs — a declarative quota source.
+//
+// A spec is a TOML file that tells mdrv-oc everything about one provider's
+// quota endpoint: where to call, how to authenticate, where the key comes
+// from, and how to read the numbers out of the response. Adding a provider
+// whose quota is a JSON document is adding a file — no Rust.
+//
+// Three kinds of fields read a response:
+//   paths       `used_pct = "window_5h_used_pct"`
+//   base+where  narrow a window to one array element (see `path.rs`)
+//   expressions `used_pct = { expr = "100 * (1 - total / (plan + exchanged))" }`
+//
+// The built-ins live in `builtins/*.toml` and are compiled in; users drop
+// extra specs into `~/.config/mdrv-oc/quota.d/` (a file there replaces the
+// built-in with the same id).
+//
+// A window whose paths do not resolve is skipped, not fatal: a plan change
+// on the provider's side degrades to a warning ("no data"), never a crash.
+// ===========================================================================
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::path::{self, Base, EvalError, Expr};
+use super::snapshot::WindowStat;
+use crate::error::{Error, Result};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    /// Unique id; equals an OpenCode provider id or its canonical id.
+    pub id: String,
+    /// Short label for the `line`/`detail` templates.
+    pub label: String,
+    /// Other provider ids that map to this source.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Minimum seconds between two fetches; `[quota]`/`[quota.providers.<id>]`
+    /// in the config override it.
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+    pub request: Request,
+    #[serde(default)]
+    pub auth: Option<Auth>,
+    /// Where the key may come from, tried in order.
+    #[serde(default)]
+    pub credentials: Vec<Credential>,
+    /// When set, the response is only accepted if the value at `path`
+    /// equals `equals` (Z.AI answers 200 with `code != 200` on errors).
+    #[serde(default)]
+    pub success: Option<Condition>,
+    /// Path to a human-readable error message inside a failure response.
+    #[serde(default)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub plan: Option<Field>,
+    #[serde(default)]
+    pub windows: Vec<Window>,
+    /// Rules that mark the quota as gone regardless of percentages.
+    #[serde(default)]
+    pub exhausted: Vec<Exhausted>,
+    /// The file this spec was loaded from; `None` for a built-in. Set by
+    /// [`load_builtins`]/[`super::source::load`], never parsed.
+    #[serde(skip)]
+    pub defined_in: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub url: String,
+    /// `GET` (default) or `POST`.
+    #[serde(default = "default_method")]
+    pub method: String,
+    /// Static headers sent with every request.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_method() -> String {
+    "GET".into()
+}
+
+fn default_timeout() -> u64 {
+    20
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Auth {
+    /// Header name, usually `Authorization`.
+    pub header: String,
+    /// Header value; `{key}` is replaced with the credential.
+    #[serde(default = "default_auth_format")]
+    pub format: String,
+}
+
+fn default_auth_format() -> String {
+    "Bearer {key}".into()
+}
+
+/// Exactly one source: `opencode = "<provider id>"`, `env = "NAME"` or
+/// `command = ["pass", "show", "ai/zai"]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Credential {
+    Opencode(String),
+    Env(String),
+    Command(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    pub path: String,
+    pub equals: Value,
+}
+
+/// A value copied out of the response as text: `"data.level"` or
+/// `{ path = "data.level" }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Window {
+    pub name: String,
+    /// Fields below are read relative to this element.
+    #[serde(default)]
+    pub base: Option<Base>,
+    pub used_pct: UsedPct,
+    #[serde(default)]
+    pub used: Option<String>,
+    #[serde(default)]
+    pub limit: Option<String>,
+    #[serde(default)]
+    pub unit: Option<String>,
+    /// Display factor applied to `used` and `limit` (0.000001 turns
+    /// micro-coins into coins).
+    #[serde(default)]
+    pub scale: Option<f64>,
+    #[serde(default)]
+    pub resets_at: Option<Resets>,
+    /// The window `{pct}` and the guard act on.
+    #[serde(default)]
+    pub primary: bool,
+}
+
+/// When the window resets: `"nextResetTime"` (epoch milliseconds) or
+/// `{ path = "resets_at", unit = "iso8601" }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resets {
+    pub path: String,
+    pub unit: Unit,
+}
+
+fn default_unit() -> Unit {
+    Unit::Ms
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Unit {
+    /// Epoch milliseconds.
+    Ms,
+    /// Epoch seconds.
+    S,
+    /// RFC 3339 text (`2026-12-31T00:00:00+00:00`).
+    Iso8601,
+}
+
+impl Unit {
+    fn as_str(self) -> &'static str {
+        match self {
+            Unit::Ms => "millisecond",
+            Unit::S => "second",
+            Unit::Iso8601 => "RFC 3339",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum UsedPct {
+    Path(String),
+    Expr(ExprDef),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExprDef {
+    pub expr: String,
+    pub vars: BTreeMap<String, Var>,
+    compiled: Option<Expr>,
+}
+
+impl ExprDef {
+    fn compile(&mut self, spec: &str) -> Result<()> {
+        let compiled = Expr::parse(&self.expr)
+            .map_err(|e| invalid(spec, &format!("used_pct expr {:?}: {e}", self.expr)))?;
+        self.compiled = Some(compiled);
+        Ok(())
+    }
+
+    fn compiled(&self) -> &Expr {
+        self.compiled
+            .as_ref()
+            .expect("expressions are compiled when the spec is parsed")
+    }
+}
+
+/// An expression variable: a path relative to the window's base, or a
+/// constant number.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Var {
+    Path(String),
+    Const(f64),
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exhausted {
+    /// Matches when the response has one of these HTTP statuses.
+    #[serde(default, deserialize_with = "de_statuses")]
+    pub http_status: Vec<u16>,
+    /// Matches when the value at `path` equals `equals`.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub equals: Option<Value>,
+}
+
+/// `http_status = 402` or `http_status = [402, 429]`.
+fn de_statuses<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<u16>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(u16),
+        Many(Vec<u16>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(n) => vec![n],
+        OneOrMany::Many(v) => v,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Hand-written deserializers for the "one of a few shapes" fields. Untagged
+// enums would accept the same input but report every typo as "did not match
+// any variant"; these name the offending key.
+// ---------------------------------------------------------------------------
+
+impl<'de> Deserialize<'de> for UsedPct {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = UsedPct;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a path such as \"percentage\", or a table { expr = \"...\" }")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<UsedPct, E> {
+                Ok(UsedPct::Path(v.to_owned()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<UsedPct, A::Error> {
+                let mut expr: Option<String> = None;
+                let mut vars = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "expr" => expr = Some(map.next_value()?),
+                        "vars" => vars = map.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::unknown_field(other, &["expr", "vars"]));
+                        }
+                    }
+                }
+                match expr {
+                    Some(expr) => Ok(UsedPct::Expr(ExprDef {
+                        expr,
+                        vars,
+                        compiled: None,
+                    })),
+                    None => Err(serde::de::Error::missing_field("expr")),
+                }
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for Field {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Field;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a path such as \"data.level\", or { path = \"data.level\" }")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Field, E> {
+                Ok(Field { path: v.to_owned() })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Field, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct T {
+                    path: String,
+                }
+                let t = T::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(Field { path: t.path })
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for Resets {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Resets;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a path such as \"nextResetTime\" (epoch milliseconds), \
+                     or { path = \"resets_at\", unit = \"iso8601\" }",
+                )
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Resets, E> {
+                Ok(Resets {
+                    path: v.to_owned(),
+                    unit: Unit::Ms,
+                })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Resets, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct T {
+                    path: String,
+                    #[serde(default = "default_unit")]
+                    unit: Unit,
+                }
+                let t = T::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(Resets {
+                    path: t.path,
+                    unit: t.unit,
+                })
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for Var {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Var;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a path or a constant number")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Var, E> {
+                Ok(Var::Path(v.to_owned()))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Var, E> {
+                Ok(Var::Const(v as f64))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Var, E> {
+                Ok(Var::Const(v as f64))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Var, E> {
+                Ok(Var::Const(v))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for Credential {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Credential;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a table with exactly one of `opencode = \"<provider id>\"`, \
+                     `env = \"NAME\"` or `command = [\"prog\", \"arg\"]`",
+                )
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Credential, A::Error> {
+                let mut found: Vec<Credential> = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "opencode" => found.push(Credential::Opencode(map.next_value()?)),
+                        "env" => found.push(Credential::Env(map.next_value()?)),
+                        "command" => found.push(Credential::Command(map.next_value()?)),
+                        other => {
+                            return Err(serde::de::Error::unknown_field(
+                                other,
+                                &["opencode", "env", "command"],
+                            ));
+                        }
+                    }
+                }
+                match found.len() {
+                    1 => Ok(found.pop().expect("one entry")),
+                    0 => Err(serde::de::Error::custom(
+                        "a credential needs one of `opencode`, `env` or `command`",
+                    )),
+                    _ => Err(serde::de::Error::custom(
+                        "a credential takes only one of `opencode`, `env` or `command`",
+                    )),
+                }
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing and validation
+// ---------------------------------------------------------------------------
+
+impl Spec {
+    /// Parse and validate a spec. `name` (a file stem or provider id) only
+    /// prefixes error messages.
+    pub fn parse(text: &str, name: &str) -> Result<Spec> {
+        let mut spec: Spec =
+            toml_edit::de::from_str(text).map_err(|e| invalid(name, &e.to_string()))?;
+        spec.request.method = spec.request.method.to_ascii_uppercase();
+        spec.validate(name)?;
+        for window in &mut spec.windows {
+            if let UsedPct::Expr(expr) = &mut window.used_pct {
+                expr.compile(name)?;
+            }
+        }
+        Ok(spec)
+    }
+
+    fn validate(&self, name: &str) -> Result<()> {
+        let id = &self.id;
+        if id.is_empty() {
+            return Err(invalid(name, "id must not be empty"));
+        }
+        if self.label.is_empty() {
+            return Err(invalid(name, "label must not be empty"));
+        }
+        if self.aliases.contains(id) {
+            return Err(invalid(
+                name,
+                &format!("aliases must not repeat the id {id:?}"),
+            ));
+        }
+        let url = &self.request.url;
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(invalid(
+                name,
+                &format!("request.url must be an http(s) URL, got {url:?}"),
+            ));
+        }
+        if !matches!(self.request.method.as_str(), "GET" | "POST") {
+            return Err(invalid(
+                name,
+                &format!(
+                    "request.method must be GET or POST, got {:?}",
+                    self.request.method
+                ),
+            ));
+        }
+        if !(1..=300).contains(&self.request.timeout_secs) {
+            return Err(invalid(
+                name,
+                "request.timeout_secs must be between 1 and 300",
+            ));
+        }
+        if let Some(auth) = &self.auth
+            && (auth.header.is_empty() || !auth.format.contains("{key}"))
+        {
+            return Err(invalid(
+                name,
+                "auth needs a header name and a format containing {key}",
+            ));
+        }
+        for credential in &self.credentials {
+            let bad = |what: &str| invalid(name, &format!("credentials: {what}"));
+            match credential {
+                Credential::Opencode(id) if id.is_empty() => {
+                    return Err(bad("`opencode` needs a provider id"));
+                }
+                Credential::Env(var) if var.is_empty() => {
+                    return Err(bad("`env` needs a variable name"));
+                }
+                Credential::Command(argv) if argv.is_empty() => {
+                    return Err(bad("`command` needs a program"));
+                }
+                _ => {}
+            }
+        }
+        if self.success.as_ref().is_some_and(|c| c.path.is_empty()) {
+            return Err(invalid(name, "success.path must not be empty"));
+        }
+        if self.windows.is_empty() {
+            return Err(invalid(name, "at least one [[windows]] entry is needed"));
+        }
+        for window in &self.windows {
+            if window.name.is_empty() {
+                return Err(invalid(name, "windows.name must not be empty"));
+            }
+            if matches!(&window.used_pct, UsedPct::Path(p) if p.is_empty()) {
+                return Err(invalid(
+                    name,
+                    &format!("window {}: used_pct path must not be empty", window.name),
+                ));
+            }
+        }
+        for rule in &self.exhausted {
+            let by_path = rule.path.is_some() && rule.equals.is_some();
+            if rule.http_status.is_empty() && !by_path {
+                return Err(invalid(
+                    name,
+                    "an [[exhausted]] rule needs http_status, or path and equals",
+                ));
+            }
+            if (rule.path.is_some()) != rule.equals.is_some() {
+                return Err(invalid(
+                    name,
+                    "an [[exhausted]] rule needs both path and equals",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every provider id this spec answers for.
+    pub fn provider_ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.id.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
+
+    // -- reading a response ------------------------------------------------
+
+    /// Interpret one response. `Err` carries the message to show and whether
+    /// the failure means the quota is gone (an `[[exhausted]]` rule matched).
+    pub fn interpret(&self, http_status: u16, body: &str) -> std::result::Result<Parsed, Failed> {
+        let mut failed = Failed {
+            message: String::new(),
+            exhausted: self
+                .exhausted
+                .iter()
+                .any(|r| r.http_status.contains(&http_status)),
+        };
+        let ok = (200..300).contains(&http_status);
+        let json: Value = match serde_json::from_str(body) {
+            Ok(json) => json,
+            Err(e) => {
+                failed.message = if ok {
+                    format!("not JSON ({e}): {}", snippet(body))
+                } else {
+                    format!("HTTP {http_status}: {}", snippet(body))
+                };
+                return Err(failed);
+            }
+        };
+        // Rules on the body count for every status: a provider says "out
+        // of coins" with a 402, a 429 or inside a 200 envelope.
+        for rule in self.exhausted.iter().filter(|r| r.path.is_some()) {
+            let path = rule.path.as_deref().unwrap_or_default();
+            if path::get(&json, path).is_some_and(|v| {
+                path::values_equal(v, rule.equals.as_ref().unwrap_or(&Value::Null))
+            }) {
+                failed.exhausted = true;
+            }
+        }
+        if !ok {
+            failed.message = format!(
+                "HTTP {http_status}: {}",
+                self.message_in(&json).unwrap_or_else(|| snippet(body))
+            );
+            return Err(failed);
+        }
+        if let Some(cond) = &self.success {
+            let holds =
+                path::get(&json, &cond.path).is_some_and(|v| path::values_equal(v, &cond.equals));
+            if !holds {
+                failed.message = self
+                    .message_in(&json)
+                    .unwrap_or_else(|| format!("request failed ({})", cond.path));
+                return Err(failed);
+            }
+        }
+        let mut parsed = Parsed {
+            plan: self
+                .plan
+                .as_ref()
+                .and_then(|f| path::get(&json, &f.path))
+                .and_then(text_of),
+            exhausted: failed.exhausted,
+            ..Parsed::default()
+        };
+        // Two windows may share a name: they are alternatives (Z.AI reports
+        // TOKENS_LIMIT on lite plans, CREDIT_LIMIT on the others). The first
+        // that resolves wins and clears the others' complaints. A window the
+        // response does not mention at all is simply not reported by that
+        // plan — not a complaint.
+        let mut warnings: Vec<String> = Vec::new();
+        for window in &self.windows {
+            if parsed.windows.iter().any(|w| w.name == window.name) {
+                continue;
+            }
+            let prefix = format!("window {}: ", window.name);
+            match self.read_window(window, &json) {
+                Ok(Some(stat)) => {
+                    warnings.retain(|w| !w.starts_with(&prefix));
+                    parsed.windows.push(stat);
+                }
+                Ok(None) => {}
+                Err(reason) => warnings.push(format!("{prefix}{reason}")),
+            }
+        }
+        parsed.warnings = warnings;
+        // `primary` belongs to the window name: whichever limit type the
+        // plan reports, the 5-hour window drives the badge and the guard.
+        let primary: BTreeSet<&str> = self
+            .windows
+            .iter()
+            .filter(|w| w.primary)
+            .map(|w| w.name.as_str())
+            .collect();
+        for stat in &mut parsed.windows {
+            stat.primary = primary.contains(stat.name.as_str());
+        }
+        if parsed.windows.is_empty() {
+            parsed.warnings.clear();
+            failed.message = format!(
+                "no data: {}",
+                self.message_in(&json).unwrap_or_else(|| {
+                    format!("the response matched no window ({})", snippet(body))
+                })
+            );
+            return Err(failed);
+        }
+        Ok(parsed)
+    }
+
+    /// The text at `error_message`, when there is one.
+    fn message_in(&self, json: &Value) -> Option<String> {
+        self.error_message
+            .as_deref()
+            .and_then(|p| path::get(json, p))
+            .and_then(text_of)
+    }
+
+    fn read_window(
+        &self,
+        window: &Window,
+        root: &Value,
+    ) -> std::result::Result<Option<WindowStat>, String> {
+        let base = match &window.base {
+            Some(base) => match path::select(root, base) {
+                Some(base) => base,
+                None => return Ok(None),
+            },
+            None => root,
+        };
+        let number_at = |what: &str, p: &str| {
+            path::get(base, p)
+                .and_then(path::number)
+                .ok_or_else(|| format!("{what} `{p}` is not a number"))
+        };
+        let used_pct = match &window.used_pct {
+            UsedPct::Path(p) => number_at("used_pct", p)?,
+            UsedPct::Expr(expr) => {
+                let mut vars = BTreeMap::new();
+                for (name, var) in &expr.vars {
+                    let n = match var {
+                        Var::Path(p) => number_at(&format!("var {name}"), p)?,
+                        Var::Const(c) => *c,
+                    };
+                    vars.insert(name.clone(), n);
+                }
+                // `used` and `limit` name the window's own fields.
+                for (name, p) in [("used", &window.used), ("limit", &window.limit)] {
+                    if let Some(n) = p
+                        .as_deref()
+                        .and_then(|p| path::get(base, p))
+                        .and_then(path::number)
+                    {
+                        vars.entry(name.to_owned()).or_insert(n);
+                    }
+                }
+                expr.compiled().eval(&vars).map_err(|e| match e {
+                    EvalError::UnknownVariable(name) => format!("var {name} is not defined"),
+                    EvalError::DivideByZero => e.to_string(),
+                })?
+            }
+        };
+        let scale = window.scale.unwrap_or(1.0);
+        let amount = |p: &Option<String>| {
+            p.as_deref()
+                .and_then(|p| path::get(base, p))
+                .and_then(path::number)
+                .map(|n| n * scale)
+        };
+        let resets_at_ms = match &window.resets_at {
+            Some(resets) => self.reset_ms(base, resets)?,
+            None => None,
+        };
+        Ok(Some(WindowStat {
+            name: window.name.clone(),
+            used_pct,
+            used: amount(&window.used),
+            limit: amount(&window.limit),
+            unit: window.unit.clone(),
+            resets_at_ms,
+            primary: window.primary,
+            level: super::snapshot::Level::Unknown,
+        }))
+    }
+
+    fn reset_ms(&self, base: &Value, resets: &Resets) -> std::result::Result<Option<i64>, String> {
+        // A missing reset is fine — some windows simply do not have one.
+        let Some(value) = path::get(base, &resets.path) else {
+            return Ok(None);
+        };
+        let ms = match resets.unit {
+            Unit::Ms => path::number(value).map(|n| n as i64),
+            Unit::S => path::number(value).map(|n| (n * 1000.0) as i64),
+            Unit::Iso8601 => value
+                .as_str()
+                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                .map(|t| t.as_millisecond()),
+        };
+        ms.map(Some).ok_or_else(|| {
+            format!(
+                "resets_at `{}` is not an {} value",
+                resets.path,
+                resets.unit.as_str()
+            )
+        })
+    }
+}
+
+/// A successful read of one response.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Parsed {
+    pub plan: Option<String>,
+    pub windows: Vec<WindowStat>,
+    pub exhausted: bool,
+    /// Windows that were skipped, with the reason.
+    pub warnings: Vec<String>,
+}
+
+/// A failed read: what to show, and whether the quota is known to be gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    pub message: String,
+    pub exhausted: bool,
+}
+
+fn text_of(value: &Value) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        return Some(s.to_owned());
+    }
+    value.as_f64().map(|n| format!("{n}"))
+}
+
+/// First `max` characters of a body on one line — for error messages.
+pub fn snippet(body: &str) -> String {
+    const MAX: usize = 200;
+    let one_line: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MAX {
+        return one_line;
+    }
+    let cut: String = one_line.chars().take(MAX).collect();
+    format!("{cut}…")
+}
+
+fn invalid(name: &str, msg: &str) -> Error {
+    Error::InvalidInput {
+        msg: format!("quota spec {name}: {msg}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-ins
+// ---------------------------------------------------------------------------
+
+/// Compiled-in specs: (id, TOML text). A user file with the same id wins.
+pub const BUILTINS: &[(&str, &str)] = &[
+    (
+        "zai-coding-plan",
+        include_str!("builtins/zai-coding-plan.toml"),
+    ),
+    ("zaleris", include_str!("builtins/zaleris.toml")),
+    ("openkodo", include_str!("builtins/openkodo.toml")),
+];
+
+pub fn load_builtins() -> Result<Vec<Spec>> {
+    BUILTINS
+        .iter()
+        .map(|(id, text)| Spec::parse(text, id))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    const ZAI_LITE: &str = include_str!("fixtures/zai-coding-plan.lite.json");
+    const ZALERIS_BALANCE: &str = include_str!("fixtures/zaleris.balance.json");
+    const OPENKODO_USAGE: &str = include_str!("fixtures/openkodo.usage.json");
+
+    fn builtin(id: &str) -> Spec {
+        load_builtins()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap_or_else(|| panic!("no builtin {id}"))
+    }
+
+    #[test]
+    fn all_builtins_parse() {
+        let specs = load_builtins().unwrap();
+        let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["zai-coding-plan", "zaleris", "openkodo"]);
+    }
+
+    #[test]
+    fn zai_lite_response_reads_the_token_window() {
+        let spec = builtin("zai-coding-plan");
+        let parsed = spec.interpret(200, ZAI_LITE).unwrap();
+        assert_eq!(parsed.plan.as_deref(), Some("lite"));
+        assert!(!parsed.exhausted);
+        assert_eq!(parsed.warnings, Vec::<String>::new());
+        assert_eq!(
+            parsed.windows,
+            vec![WindowStat {
+                name: "5h".into(),
+                used_pct: 7.0,
+                used: None,
+                limit: None,
+                unit: None,
+                resets_at_ms: Some(1_798_616_886_541),
+                primary: true,
+                level: crate::quota::snapshot::Level::Unknown,
+            }]
+        );
+    }
+
+    #[test]
+    fn zai_credit_plan_switches_to_the_credit_windows() {
+        let spec = builtin("zai-coding-plan");
+        let body = json!({ "code": 200, "success": true, "data": { "level": "pro", "limits": [
+            { "type": "CREDIT_LIMIT", "unit": 3, "number": 5, "currentValue": 1500, "usage": 3000, "percentage": 50, "nextResetTime": 1_800_000_000_000i64 },
+            { "type": "CREDIT_LIMIT", "unit": 6, "number": 7, "currentValue": 9000, "usage": 30000, "percentage": 30, "nextResetTime": 1_800_500_000_000i64 },
+        ]}});
+        let parsed = spec.interpret(200, &body.to_string()).unwrap();
+        assert_eq!(parsed.plan.as_deref(), Some("pro"));
+        let names: Vec<&str> = parsed.windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["5h", "7d"]);
+        let five = &parsed.windows[0];
+        assert_eq!(
+            (five.used_pct, five.used, five.limit, five.unit.as_deref()),
+            (50.0, Some(1500.0), Some(3000.0), Some("credits"))
+        );
+        assert!(five.primary);
+        assert_eq!(parsed.windows[1].resets_at_ms, Some(1_800_500_000_000));
+    }
+
+    #[test]
+    fn zai_error_envelope_is_reported_not_parsed() {
+        let spec = builtin("zai-coding-plan");
+        let failed = spec
+            .interpret(200, r#"{"code":429,"msg":"rate limited","success":false}"#)
+            .unwrap_err();
+        assert_eq!(
+            failed,
+            Failed {
+                message: "rate limited".into(),
+                exhausted: false
+            }
+        );
+
+        let failed = spec
+            .interpret(401, r#"{"code":401,"msg":"invalid key"}"#)
+            .unwrap_err();
+        assert_eq!(
+            failed,
+            Failed {
+                message: "HTTP 401: invalid key".into(),
+                exhausted: false
+            }
+        );
+
+        let failed = spec.interpret(200, r#"{"code":200,"data":{"level":"lite","limits":[{"type":"TIME_LIMIT","percentage":0}]}}"#).unwrap_err();
+        assert!(failed.message.starts_with("no data:"), "{failed:?}");
+        assert!(failed.message.contains("TIME_LIMIT"), "{failed:?}");
+    }
+
+    #[test]
+    fn zaleris_balance_computes_headroom_over_plan_and_exchanged_coins() {
+        let spec = builtin("zaleris");
+        let parsed = spec.interpret(200, ZALERIS_BALANCE).unwrap();
+        assert_eq!(parsed.plan.as_deref(), Some("Ultra"));
+        assert_eq!(parsed.windows.len(), 1);
+        let daily = &parsed.windows[0];
+        assert_eq!(daily.name, "daily");
+        assert_eq!(daily.used_pct, 0.0);
+        assert_eq!(daily.used, Some(0.0));
+        assert_eq!(daily.limit, Some(6000.0));
+        assert_eq!(daily.unit.as_deref(), Some("coins"));
+        assert_eq!(daily.resets_at_ms, Some(1_798_675_200_000)); // 2026-12-31T00:00:00Z
+        assert!(daily.primary);
+
+        // 1.5e9 micro used from the plan, 1e9 exchanged coins in reserve.
+        let mut body: Value = serde_json::from_str(ZALERIS_BALANCE).unwrap();
+        body["plan_used_micro"] = json!(1_500_000_000u64);
+        body["plan_remaining_micro"] = json!(4_500_000_000u64);
+        body["exchanged_balance_micro"] = json!(1_000_000_000u64);
+        body["total_available_micro"] = json!(5_500_000_000u64);
+        let parsed = spec.interpret(200, &body.to_string()).unwrap();
+        let daily = &parsed.windows[0];
+        assert!(
+            (daily.used_pct - 21.428_571_428_571_427).abs() < 1e-9,
+            "{}",
+            daily.used_pct
+        );
+        assert_eq!(daily.used, Some(1500.0));
+    }
+
+    #[test]
+    fn zaleris_errors_distinguish_bad_key_from_no_coins() {
+        let spec = builtin("zaleris");
+        let failed = spec
+            .interpret(401, r#"{"error":{"message":"Invalid, expired, or revoked API key.","type":"authentication_error","code":"invalid_api_key"}}"#)
+            .unwrap_err();
+        assert_eq!(
+            failed,
+            Failed {
+                message: "HTTP 401: Invalid, expired, or revoked API key.".into(),
+                exhausted: false
+            }
+        );
+        let failed = spec
+            .interpret(429, r#"{"error":{"message":"Not enough coins left for this request.","code":"insufficient_coins"}}"#)
+            .unwrap_err();
+        assert!(failed.exhausted, "{failed:?}");
+        // The other 429s are rate limits, not an empty quota.
+        let failed = spec
+            .interpret(
+                429,
+                r#"{"error":{"message":"Your plan's RPM limit was reached.","code":"rate_limit_exceeded"}}"#,
+            )
+            .unwrap_err();
+        assert_eq!(
+            failed,
+            Failed {
+                message: "HTTP 429: Your plan's RPM limit was reached.".into(),
+                exhausted: false
+            }
+        );
+        let failed = spec.interpret(500, "<html>oops</html>").unwrap_err();
+        assert_eq!(failed.message, "HTTP 500: <html>oops</html>");
+    }
+
+    #[test]
+    fn openkodo_reads_three_iso_windows() {
+        let spec = builtin("openkodo");
+        let parsed = spec.interpret(200, OPENKODO_USAGE).unwrap();
+        assert_eq!(parsed.plan.as_deref(), Some("Pro"));
+        let rows: Vec<(&str, f64, Option<i64>, bool)> = parsed
+            .windows
+            .iter()
+            .map(|w| (w.name.as_str(), w.used_pct, w.resets_at_ms, w.primary))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("5h", 94.4, Some(1_796_055_104_000), true), // 2026-11-30T16:11:44Z
+                ("7d", 38.6, Some(1_796_637_742_000), false), // 2026-12-07T10:02:22Z
+                ("plan", 19.3, Some(1_798_624_942_000), false), // 2026-12-30T10:02:22Z
+            ]
+        );
+        let failed = spec
+            .interpret(402, "{\"error\":\"credit exhausted\"}")
+            .unwrap_err();
+        assert!(failed.exhausted, "{failed:?}");
+        let failed = spec
+            .interpret(429, "{\"error\":\"slow down\"}")
+            .unwrap_err();
+        assert!(!failed.exhausted, "{failed:?}");
+    }
+
+    #[test]
+    fn expression_variables_and_skipped_windows() {
+        let spec = Spec::parse(
+            r#"
+id = "x"
+label = "X"
+[request]
+url = "https://x.test/q"
+[[windows]]
+name = "a"
+used = "used"
+limit = "limit"
+used_pct = { expr = "100 * used / limit" }
+[[windows]]
+name = "b"
+used_pct = { expr = "100 * left / total", vars = { left = "left", total = 4 } }
+[[windows]]
+name = "zero"
+used = "zero_used"
+limit = "zero_limit"
+used_pct = { expr = "100 * used / limit" }
+resets_at = { path = "when", unit = "iso8601" }
+"#,
+            "test",
+        )
+        .unwrap();
+        let full = json!({
+            "used": 1, "limit": 4, "left": 3,
+            "zero_used": 0, "zero_limit": 1,
+        });
+        fn names(p: &Parsed) -> Vec<&str> {
+            p.windows
+                .iter()
+                .map(|w| w.name.as_str())
+                .collect::<Vec<_>>()
+        }
+
+        // used_pct divides by zero: that window is skipped, the rest survive.
+        let body = json!({ "used": 1, "limit": 4, "left": 3, "zero_used": 0, "zero_limit": 0 });
+        let parsed = spec.interpret(200, &body.to_string()).unwrap();
+        assert_eq!(names(&parsed), ["a", "b"]);
+        let a = &parsed.windows[0];
+        assert_eq!(a.used_pct, 25.0);
+        assert_eq!(b_pct(&parsed), 75.0);
+        assert_eq!(parsed.warnings, vec!["window zero: division by zero"]);
+
+        // A missing reset is fine, a malformed one skips only that window.
+        let mut body = full.clone();
+        body["when"] = json!("not a date");
+        let parsed = spec.interpret(200, &body.to_string()).unwrap();
+        assert_eq!(names(&parsed), ["a", "b"]);
+        assert_eq!(
+            parsed.warnings,
+            vec!["window zero: resets_at `when` is not an RFC 3339 value"]
+        );
+
+        let mut body = full.clone();
+        body["when"] = json!("2026-12-31T00:00:00Z");
+        let parsed = spec.interpret(200, &body.to_string()).unwrap();
+        assert_eq!(names(&parsed), ["a", "b", "zero"]);
+        assert_eq!(parsed.windows[0].resets_at_ms, None);
+        assert_eq!(parsed.windows[2].resets_at_ms, Some(1_798_675_200_000));
+        assert_eq!(parsed.warnings, Vec::<String>::new());
+
+        // A missing variable skips its window too.
+        let parsed = spec.interpret(200, r#"{"used":1,"limit":4}"#).unwrap();
+        assert_eq!(names(&parsed), ["a"]);
+        assert_eq!(parsed.warnings.len(), 2);
+    }
+
+    fn b_pct(parsed: &Parsed) -> f64 {
+        parsed
+            .windows
+            .iter()
+            .find(|w| w.name == "b")
+            .unwrap()
+            .used_pct
+    }
+
+    #[test]
+    fn validation_names_the_problem() {
+        let err = |text: &str| Spec::parse(text, "bad").unwrap_err().to_string();
+        assert!(
+            err("id = \"x\"\nlabel = \"X\"\n").contains("request"),
+            "missing request"
+        );
+        let base = "id = \"x\"\nlabel = \"X\"\n[request]\nurl = \"ftp://x\"\n";
+        assert!(err(base).contains("request.url must be an http(s) URL"));
+        let base =
+            "id = \"x\"\nlabel = \"X\"\n[request]\nurl = \"https://x\"\nmethod = \"DELETE\"\n";
+        assert!(err(base).contains("request.method must be GET or POST"));
+        let base = "id = \"x\"\nlabel = \"X\"\nnope = 1\n[request]\nurl = \"https://x\"\n";
+        assert!(err(base).contains("unknown field `nope`"), "{}", err(base));
+        let base = "id = \"x\"\nlabel = \"X\"\n[request]\nurl = \"https://x\"\n";
+        assert!(err(base).contains("at least one [[windows]]"));
+        let base = "id = \"x\"\nlabel = \"X\"\n[request]\nurl = \"https://x\"\n[[windows]]\nname = \"a\"\nused_pct = { exprs = \"1\" }\n";
+        assert!(err(base).contains("unknown field `exprs`"), "{}", err(base));
+        let base = "id = \"x\"\nlabel = \"X\"\n[request]\nurl = \"https://x\"\n[[windows]]\nname = \"a\"\nused_pct = { expr = \"1 +\" }\n";
+        assert!(err(base).contains("used_pct expr \"1 +\": unexpected end of expression"));
+        let base = "id = \"x\"\nlabel = \"X\"\n[request]\nurl = \"https://x\"\n[[windows]]\nname = \"a\"\nused_pct = \"p\"\n[[exhausted]]\npath = \"e.code\"\n";
+        assert!(
+            err(base).contains("needs http_status, or path and equals"),
+            "{}",
+            err(base)
+        );
+        let base = "id = \"x\"\nlabel = \"X\"\n[request]\nurl = \"https://x\"\n[[windows]]\nname = \"a\"\nused_pct = \"p\"\n[[exhausted]]\nhttp_status = 402\npath = \"e.code\"\n";
+        assert!(
+            err(base).contains("needs both path and equals"),
+            "{}",
+            err(base)
+        );
+        let base = "id = \"x\"\nlabel = \"X\"\n[auth]\nheader = \"X-Key\"\nformat = \"raw\"\n[request]\nurl = \"https://x\"\n[[windows]]\nname = \"a\"\nused_pct = \"p\"\n";
+        assert!(err(base).contains("format containing {key}"));
+    }
+
+    #[test]
+    fn credential_entries_take_exactly_one_shape() {
+        let base = "id = \"x\"\nlabel = \"X\"\n[request]\nurl = \"https://x\"\n[[windows]]\nname = \"a\"\nused_pct = \"p\"\n";
+        let spec = Spec::parse(
+            &format!(
+                "{base}[[credentials]]\nopencode = \"zai-coding-plan\"\n[[credentials]]\nenv = \"X_KEY\"\n[[credentials]]\ncommand = [\"pass\", \"show\", \"x\"]\n"
+            ),
+            "ok",
+        )
+        .unwrap();
+        assert_eq!(
+            spec.credentials,
+            vec![
+                Credential::Opencode("zai-coding-plan".into()),
+                Credential::Env("X_KEY".into()),
+                Credential::Command(vec!["pass".into(), "show".into(), "x".into()]),
+            ]
+        );
+        let two = format!("{base}[[credentials]]\nenv = \"A\"\ncommand = [\"b\"]\n");
+        assert!(
+            Spec::parse(&two, "bad")
+                .unwrap_err()
+                .to_string()
+                .contains("only one of")
+        );
+        let none = format!("{base}[[credentials]]\n");
+        assert!(
+            Spec::parse(&none, "bad")
+                .unwrap_err()
+                .to_string()
+                .contains("needs one of")
+        );
+        let unknown = format!("{base}[[credentials]]\nkeyring = \"x\"\n");
+        assert!(
+            Spec::parse(&unknown, "bad")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `keyring`")
+        );
+        assert_eq!(spec.provider_ids().collect::<Vec<_>>(), ["x"]);
+    }
+
+    #[test]
+    fn exhausted_statuses_accept_one_or_many() {
+        let base = "id = \"x\"\nlabel = \"X\"\n[request]\nurl = \"https://x\"\n[[windows]]\nname = \"a\"\nused_pct = \"p\"\n";
+        let one = Spec::parse(&format!("{base}[[exhausted]]\nhttp_status = 402\n"), "ok").unwrap();
+        assert_eq!(one.exhausted[0].http_status, [402]);
+        let many = Spec::parse(
+            &format!("{base}[[exhausted]]\nhttp_status = [402, 429]\n"),
+            "ok",
+        )
+        .unwrap();
+        assert_eq!(many.exhausted[0].http_status, [402, 429]);
+        let bad = format!("{base}[[exhausted]]\nhttp_status = \"402\"\n");
+        assert!(Spec::parse(&bad, "bad").is_err());
+    }
+}
