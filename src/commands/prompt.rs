@@ -51,7 +51,7 @@ pub(crate) fn cmd_session_prompt(args: PromptArgs) -> Result<()> {
         Some(schedule::parse_due(
             args.at.as_deref(),
             args.in_.as_deref(),
-            &jiff::Zoned::now(),
+            &jiff::ZonedDateTime::now(),
         )?)
     } else {
         None
@@ -614,7 +614,7 @@ pub(crate) fn cmd_prompt_edit(args: EditArgs, output: Output) -> Result<()> {
         Some(schedule::parse_due(
             args.at.as_deref(),
             args.in_.as_deref(),
-            &jiff::Zoned::now(),
+            &jiff::ZonedDateTime::now(),
         )?)
     } else {
         None

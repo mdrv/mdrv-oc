@@ -653,7 +653,7 @@ pub fn sanitize_name(raw: &str) -> Option<String> {
 /// Local-timezone `YYYY-MM-DD` (in `tz`) of a Unix-millis timestamp.
 pub fn date_string_for(ms: i64, tz: &jiff::tz::TimeZone) -> Option<String> {
     let ts = jiff::Timestamp::from_millisecond(ms).ok()?;
-    Some(ts.to_zoned(tz.clone()).date().to_string())
+    Some(ts.to_zoned_datetime(tz.clone()).date().to_string())
 }
 
 /// Default export file stem: `YYYY-MM-DD_<slug>_ses_<id8>` where the date is

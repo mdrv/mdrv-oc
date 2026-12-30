@@ -52,21 +52,21 @@ path = "src/main.rs"
 [dependencies]
 # `clap` with the `derive` feature = define the CLI with plain Rust structs +
 # `#[derive(Parser)]` attributes. Mirrors `mdrv-ink`.
-clap = { version = "4.6.1", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 # `rusqlite` = the standard Rust binding to SQLite. We enable `bundled` so the
 # build compiles its own SQLite (libsqlite3-sys) — no system libsqlite3 needed,
 # which makes the binary self-contained and the version predictable. OpenCode
 # runs its DB in WAL mode with foreign keys; we set the same pragmas on open.
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # `serde` + `serde_json` = serialization for the `--json` / `--pretty` modes.
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 # `anyhow` = ergonomic error type for application (binary) code. The library
 # keeps a narrow, typed error (`src/error.rs`); the binary uses `anyhow` so a
 # `?` bubbles context all the way to `main` and prints + exits non-zero.
-anyhow = "1.0.103"
+anyhow = "1.0.105"
 
 # `zstd` = bindings to the C libzstd. Session exports compress to
 # `<id>.json.zst` by default (JSON shrinks 4-8x; level 3 runs at hundreds of
@@ -77,15 +77,30 @@ zstd = "0.14"
 # local-timezone `YYYY-MM-DD` prefix of export file names; on-screen date
 # display keeps the zero-dep UTC day math to stay byte-stable. Also powers
 # the prompt scheduler's `--at` / `--in` time parsing.
-jiff = "0.2"
+jiff = "1.1"
 
 # `ureq` = small blocking HTTP client (rustls TLS). Talks to the OpenCode
 # background service's HTTP API (session list, prompt delivery) — the same
 # server your `opencode serve --service` already runs, discovered via its
 # registration file under `$XDG_STATE_HOME/opencode/service.json`.
 #
+# `rustls-no-provider` plus the explicit `rustls` dependency below keep
+# `ring` as the crypto provider. Since ureq 3.6 the default `rustls` feature
+# builds aws-lc-rs instead, which pulls in cmake + a C toolchain on every
+# release target and makes the binary bigger. With only `ring` enabled,
+# rustls installs it as the process-level default provider on its own.
+ureq = { version = "3.6", default-features = false, features = [
+    "rustls-no-provider",
+    "rustls-webpki-roots",
+    "gzip",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
+
 # Queue/daemon locking needs no crate: Rust ≥1.89 ships file locks in std.
-ureq = "3"
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"   # coloured diff output in failing tests

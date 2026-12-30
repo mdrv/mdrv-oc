@@ -588,7 +588,7 @@ pub fn now_ms() -> i64 {
 /// (`T` also works as the separator, seconds optional), bare `HH:MM` (today
 /// if still in the future, else tomorrow), and `tomorrow HH:MM`.
 /// `--in` accepts humantime durations: `90s`, `45m`, `2h`, `1d`, `1h30m`.
-pub fn parse_due(at: Option<&str>, in_: Option<&str>, now: &jiff::Zoned) -> Result<i64> {
+pub fn parse_due(at: Option<&str>, in_: Option<&str>, now: &jiff::ZonedDateTime) -> Result<i64> {
     match (at, in_) {
         (Some(_), Some(_)) => Err(Error::InvalidInput {
             msg: "--at and --in are mutually exclusive".into(),
@@ -602,13 +602,13 @@ pub fn parse_due(at: Option<&str>, in_: Option<&str>, now: &jiff::Zoned) -> Resu
     }
 }
 
-fn parse_at(at: &str, now: &jiff::Zoned) -> Result<i64> {
+fn parse_at(at: &str, now: &jiff::ZonedDateTime) -> Result<i64> {
     let at = at.trim();
     let tz = now.time_zone().clone();
 
     // 1. RFC3339 / ISO-8601 timestamp with offset.
     if let Ok(ts) = at.parse::<jiff::Timestamp>() {
-        return Ok(ts.to_zoned(tz).timestamp().as_millisecond());
+        return Ok(ts.to_zoned_datetime(tz).timestamp().as_millisecond());
     }
 
     // 2. `tomorrow HH:MM[:SS]`
@@ -631,7 +631,7 @@ fn parse_at(at: &str, now: &jiff::Zoned) -> Result<i64> {
     {
         let iso = at.replacen(' ', "T", 1);
         let civil: jiff::civil::DateTime = iso.parse().map_err(|e| bad_when(at, e))?;
-        let z = civil.to_zoned(tz).map_err(|e| bad_when(at, e))?;
+        let z = civil.to_zoned_datetime(tz).map_err(|e| bad_when(at, e))?;
         return Ok(z.timestamp().as_millisecond());
     }
 
@@ -668,7 +668,7 @@ fn parse_hms(s: &str, original: &str) -> Result<jiff::civil::Time> {
     Ok(jiff::civil::time(h, m, sec, 0))
 }
 
-fn parse_in(dur: &str, now: &jiff::Zoned) -> Result<i64> {
+fn parse_in(dur: &str, now: &jiff::ZonedDateTime) -> Result<i64> {
     let dur = dur.trim();
     let mut span = jiff::Span::new();
     let mut total_secs: i64 = 0;
@@ -749,7 +749,7 @@ fn bad_in(input: &str) -> Error {
 pub fn format_ms(ms: i64) -> String {
     match jiff::Timestamp::from_millisecond(ms) {
         Ok(ts) => ts
-            .to_zoned(jiff::Zoned::now().time_zone().clone())
+            .to_zoned_datetime(jiff::ZonedDateTime::now().time_zone().clone())
             .strftime("%Y-%m-%d %H:%M")
             .to_string(),
         Err(_) => ms.to_string(),
@@ -765,11 +765,11 @@ mod tests {
     use super::*;
 
     /// A fixed reference point: 2026-11-03 10:00 local time.
-    fn fixed_now() -> jiff::Zoned {
+    fn fixed_now() -> jiff::ZonedDateTime {
         let iso = "2026-11-03T10:00";
         iso.parse::<jiff::civil::DateTime>()
             .unwrap()
-            .to_zoned(jiff::Zoned::now().time_zone().clone())
+            .to_zoned_datetime(jiff::ZonedDateTime::now().time_zone().clone())
             .unwrap()
     }
 
@@ -798,10 +798,10 @@ mod tests {
     fn at_parses_absolute_datetime() {
         let now = fixed_now();
         let due = parse_at("2026-11-03 12:30", &now).unwrap();
-        let parsed: jiff::Zoned = "2026-11-03T12:30"
+        let parsed: jiff::ZonedDateTime = "2026-11-03T12:30"
             .parse::<jiff::civil::DateTime>()
             .unwrap()
-            .to_zoned(now.time_zone().clone())
+            .to_zoned_datetime(now.time_zone().clone())
             .unwrap();
         assert_eq!(due, parsed.timestamp().as_millisecond());
 
