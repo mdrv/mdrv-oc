@@ -284,6 +284,7 @@ fn schedule_job(
     })?;
 
     warn_if_past(due_ms);
+    quota_hint(&job);
     if !schedule::daemon_running() {
         eprintln!(
             "⚠ no mdrv-oc daemon is running — the prompt will wait until you start one:\n  mdrv-oc daemon"
@@ -297,6 +298,35 @@ fn schedule_job(
         schedule::format_ms(due_ms)
     );
     Ok(())
+}
+
+/// A schedule-time note when the target provider's stored reading is
+/// already warn or stop: the job may be held or delivered into a window
+/// that runs out mid-run. Reads the local store only — scheduling never
+/// touches the network, and a stale reading is still worth knowing about.
+fn quota_hint(job: &Job) {
+    let Some(model) = &job.model else {
+        return;
+    };
+    let Ok(store) = oc::quota::snapshot::Store::load() else {
+        return;
+    };
+    let Some(snap) = store.providers.get(&model.provider) else {
+        return;
+    };
+    let level = match snap.level {
+        oc::quota::snapshot::Level::Warn => "warn",
+        oc::quota::snapshot::Level::Stop => "stop",
+        _ => return,
+    };
+    let pct = snap
+        .pct()
+        .map(oc::quota::format::fmt_pct)
+        .unwrap_or_else(|| "unknown".to_owned());
+    eprintln!(
+        "⚠ {} ({}) quota is at {level} ({pct}) — the job may be held or cut short",
+        snap.label, model.provider
+    );
 }
 
 /// `--dir` for `--new`, canonicalized and validated when the prompt is
@@ -447,6 +477,7 @@ fn schedule_new_job(
     })?;
 
     warn_if_past(due_ms);
+    quota_hint(&job);
     if !schedule::daemon_running() {
         eprintln!(
             "⚠ no mdrv-oc daemon is running — the prompt will wait until you start one:\n  mdrv-oc daemon"
