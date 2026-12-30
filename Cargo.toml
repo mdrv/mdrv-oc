@@ -100,6 +100,14 @@ rustls = { version = "0.23", default-features = false, features = [
     "tls12",
 ] }
 
+# `toml_edit` = parse and re-write TOML while keeping comments and layout.
+# `mdrv-oc`'s own configuration and the quota source specs are TOML, so the
+# same file can be edited by hand, by `mdrv-oc config set`, from the Nushell
+# console and by a GUI without one of them clobbering the others' comments.
+# The `serde` feature maps a document onto typed structs; parsing goes through
+# the same crate, so the plain `toml` crate is not needed.
+toml_edit = { version = "0.25", features = ["serde"] }
+
 # Queue/daemon locking needs no crate: Rust ≥1.89 ships file locks in std.
 
 [dev-dependencies]
