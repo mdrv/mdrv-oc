@@ -1033,7 +1033,84 @@ fn invalid(name: &str, msg: &str) -> Error {
 // Built-ins
 // ---------------------------------------------------------------------------
 
-/// Compiled-in specs: (id, TOML text). A user file with the same id wins.
+/// The text `quota spec new` writes: a spec that already parses, with
+/// every optional part commented out and the common shapes shown in
+/// place. `label` defaults to the id at the call site.
+pub fn template(id: &str, label: &str, url: &str) -> String {
+    format!(
+        r##"# {id} — a quota source for mdrv-oc.
+#
+# Plain keys come before the first [table] header (a TOML rule: a key
+# after a header belongs to that table).
+#
+# Work through it like this:
+#   curl -s -H "Authorization: Bearer $KEY" {url} > response.json
+#   mdrv-oc quota spec doctor {id} --fixture response.json
+#   mdrv-oc quota check {id}
+id = "{id}"
+label = "{label}"
+# aliases = ["{id}-short"]
+# interval_secs = 300
+# error_message = "error.message"
+# plan = "plan"
+
+[request]
+url = "{url}"
+# method = "GET"
+# headers = {{ "X-Extra" = "value" }}
+# timeout_secs = 20
+
+# The header that carries the key; {{key}} is replaced with it.
+[auth]
+header = "Authorization"
+format = "Bearer {{key}}"
+
+# Where the key comes from, tried in order. Each [[credentials]] entry is
+# exactly one of opencode (a provider id in opencode), env or command.
+[[credentials]]
+env = "{ENV}_API_KEY"
+# [[credentials]]
+# opencode = "{id}"
+# [[credentials]]
+# command = ["pass", "show", "{id}/api"]
+
+# Only when the API wraps its answer: the request counts as failed unless
+# this path holds this value.
+# [success]
+# path = "ok"
+# equals = true
+
+# A window: one quota that fills up. used_pct is a path to the used
+# percent, or an expression over vars (each a path or a number):
+#   used_pct = {{ expr = "100 * used / limit", vars = {{ used = "u", limit = "l" }} }}
+[[windows]]
+name = "5h"
+used_pct = "usage.percent_used"
+# used = "usage.used"
+# limit = "usage.limit"
+# unit = "credits"
+# scale = 0.000001
+# resets_at = "usage.resets_at"
+# resets_at = {{ path = "usage.resets_at", unit = "iso8601" }}
+# base = {{ path = "windows", where = {{ name = "5h" }} }}
+primary = true
+
+# Exhaustion: an HTTP status that means "no quota left", or a path that
+# equals a value in the body. Both are allowed.
+# [[exhausted]]
+# http_status = 402
+# [[exhausted]]
+# path = "error.code"
+# equals = "insufficient_credits"
+"##,
+        id = id,
+        label = label,
+        url = url,
+        ENV = id.to_uppercase().replace('-', "_"),
+    )
+}
+
+/// Every built-in spec, by file name: (name, TOML text).
 pub const BUILTINS: &[(&str, &str)] = &[
     (
         "zai-coding-plan",
@@ -1368,6 +1445,20 @@ resets_at = { path = "when", unit = "iso8601" }
         let credit = rows.iter().find(|r| r.what == "window 7d: base").unwrap();
         assert!(!credit.ok);
         assert!(credit.note.contains("no element matched"));
+    }
+
+    #[test]
+    fn the_scaffold_parses_as_written() {
+        let text = template("acme", "Acme", "https://api.acme.example/v1/quota");
+        let spec = Spec::parse(&text, "acme.toml").unwrap();
+        assert_eq!(spec.id, "acme");
+        assert_eq!(spec.label, "Acme");
+        assert_eq!(spec.windows.len(), 1);
+        assert!(text.contains(
+            "curl -s -H \"Authorization: Bearer $KEY\" https://api.acme.example/v1/quota > response.json"
+        ));
+        assert!(text.contains("env = \"ACME_API_KEY\""));
+        assert!(text.contains("opencode = \"acme\""));
     }
 
     #[test]

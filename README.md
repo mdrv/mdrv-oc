@@ -265,6 +265,11 @@ mdrv-oc quota check --template '{label} {pct}'   # any template ({bar} {reset_in
 
 # try a spec against a recorded response, no network needed
 mdrv-oc quota test --spec ./myprovider.toml --fixture response.json
+
+# a new provider: scaffold, then audit against a real response, path by path
+mdrv-oc quota spec new myprovider --url https://api.example.com/v1/quota
+mdrv-oc quota spec doctor myprovider --fixture response.json
+mdrv-oc quota doctor myprovider                  # the same audit, live
 ```
 
 The exit code follows the worst level — `0` ok, `3` warn, `4` stop, `5`
@@ -396,7 +401,10 @@ label = "Kiro"
   finally the spec's `[[credentials]]` env/command entries.
 - **A new provider is a file, not code**: drop a spec like
   `src/quota/builtins/zaleris.toml` into the spec dir (`quota.d/` next to the
-  config) and it shows up in `quota list`. A spec describes the request, the
+  config) and it shows up in `quota list`. `quota spec new <id> --url …`
+  writes a commented scaffold there that already parses; `quota spec doctor`
+  (`quota doctor` for short) checks every path of it against a saved or live
+  response and says which ones resolved. A spec describes the request, the
   header the key goes into, which JSON paths hold the numbers, exhausted
   rules, and windows; computed percentages use a small expression language
   (`used_pct = { expr = "100 * (1 - total / (plan + exchanged))", vars = { … } }`).

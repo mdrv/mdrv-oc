@@ -562,6 +562,8 @@ mdrv-oc quota check   [PROVIDER…] [--format NAME] [--template T] [--color auto
 mdrv-oc quota status  [PROVIDER…] [--offline] [--max-age SECS] [--format …]
 mdrv-oc quota list
 mdrv-oc quota test    --spec FILE [--fixture RESPONSE.json] [--http-status N]
+mdrv-oc quota spec new ID --url URL [--label TEXT] [--force]   (added later)
+mdrv-oc quota doctor  [SOURCE] [--fixture RESPONSE.json] [--http-status N]  (alias: quota spec doctor)
 mdrv-oc config path | get KEY | set KEY VALUE | unset KEY
 ```
 

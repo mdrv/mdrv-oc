@@ -442,3 +442,54 @@ fn resolve_spec(cfg: &Config, config_path: &Path, query: &str) -> Result<(Spec, 
     let spec = Spec::parse(&text, stem)?;
     Ok((spec, format!("file {}", path.display())))
 }
+
+// ===========================================================================
+// spec new
+// ---------------------------------------------------------------------------
+
+/// Write a starting spec for a new provider under `quota.d/`. The file
+/// parses as it is; the work left is pointing the window at the real
+/// response, with `quota spec doctor` as the checklist.
+pub(crate) fn cmd_quota_spec_new(
+    id: &str,
+    url: &str,
+    label: Option<&str>,
+    force: bool,
+    out: Output,
+) -> Result<()> {
+    let valid = !id.is_empty()
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !valid {
+        bail!("provider ids are lowercase letters, digits and dashes, got {id:?}");
+    }
+    let cfg = Config::load()?;
+    let dir = cfg.spec_dir(&config::config_path()?);
+    let path = dir.join(format!("{id}.toml"));
+    if path.exists() && !force {
+        bail!(
+            "{} already exists — delete it or pass --force to overwrite it",
+            path.display()
+        );
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        &path,
+        oc::quota::spec::template(id, label.unwrap_or(id), url),
+    )?;
+    out.emit(
+        &json!({ "id": id, "path": path }),
+        || {
+            println!("wrote {}", path.display());
+            println!(
+                "next: save a response — curl -s -H \"Authorization: Bearer $KEY\" {url} > response.json"
+            );
+            println!(
+                "      point the window at it, then: mdrv-oc quota spec doctor {id} --fixture response.json"
+            );
+        },
+    );
+    Ok(())
+}

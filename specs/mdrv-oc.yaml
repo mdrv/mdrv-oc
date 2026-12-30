@@ -191,6 +191,22 @@ commands:
       flag:
         fixture: ["$files"]
         http-status=: HTTP status to report for --fixture (default 200)
+  - name: spec
+    description: Write a starting spec for a new provider, or audit one
+    commands:
+      - name: new
+        description: Write a commented starting spec under quota.d/
+        flags:
+          - --url=: The quota endpoint
+          - --label=: Short label for the status line (default the id)
+          - --force: Overwrite an existing spec file
+      - name: doctor
+        description: The same audit as quota doctor, spelled from the spec's side
+        completion:
+          positional: ["$(mdrv-oc __complete providers)"]
+          flag:
+            fixture: ["$files"]
+            http-status=: HTTP status to report for --fixture (default 200)
   - name: config
     description: Read or edit mdrv-oc's own TOML configuration
     commands:

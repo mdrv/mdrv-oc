@@ -21,10 +21,10 @@ use crate::commands::{
     EditArgs, Output, PromptArgs, cmd_config_get, cmd_config_path, cmd_config_set,
     cmd_config_unset, cmd_daemon, cmd_daemon_status, cmd_project_list, cmd_project_show,
     cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list, cmd_quota_check, cmd_quota_doctor,
-    cmd_quota_list, cmd_quota_status, cmd_quota_test, cmd_session_export, cmd_session_import,
-    cmd_session_inspect, cmd_session_list, cmd_session_list_server, cmd_session_move,
-    cmd_session_prompt, cmd_session_show, cmd_session_sync, cmd_tui, cmd_tui_extract, first_line,
-    open_db,
+    cmd_quota_list, cmd_quota_spec_new, cmd_quota_status, cmd_quota_test, cmd_session_export,
+    cmd_session_import, cmd_session_inspect, cmd_session_list, cmd_session_list_server,
+    cmd_session_move, cmd_session_prompt, cmd_session_show, cmd_session_sync, cmd_tui,
+    cmd_tui_extract, first_line, open_db,
 };
 
 // ---------------------------------------------------------------------------
@@ -564,21 +564,65 @@ pub enum QuotaCommand {
     /// a spec TOML file. Exit code: 0 the response filled the spec, 1 the
     /// spec failed against this response.
     Doctor {
-        /// Provider id, alias, or spec file path.
-        source: String,
+        #[command(flatten)]
+        args: DoctorArgs,
+    },
 
-        /// Audit this recorded response body instead of fetching.
-        #[arg(long, value_name = "FILE")]
-        fixture: Option<PathBuf>,
+    /// Writing a provider spec: start from a scaffold, audit it against a
+    /// real response.
+    Spec {
+        #[command(subcommand)]
+        cmd: SpecCommand,
+    },
+}
 
-        /// HTTP status to report for --fixture.
-        #[arg(
-            long,
-            value_name = "STATUS",
-            default_value_t = 200,
-            requires = "fixture"
-        )]
-        http_status: u16,
+/// The arguments of `quota doctor`, shared with `quota spec doctor`.
+#[derive(Debug, clap::Args)]
+pub struct DoctorArgs {
+    /// Provider id, alias, or spec file path.
+    pub source: String,
+
+    /// Audit this recorded response body instead of fetching.
+    #[arg(long, value_name = "FILE")]
+    pub fixture: Option<PathBuf>,
+
+    /// HTTP status to report for --fixture.
+    #[arg(
+        long,
+        value_name = "STATUS",
+        default_value_t = 200,
+        requires = "fixture"
+    )]
+    pub http_status: u16,
+}
+
+/// `mdrv-oc quota spec <subcommand>`.
+#[derive(Debug, clap::Subcommand)]
+pub enum SpecCommand {
+    /// Write a commented starting spec for a new provider under quota.d/.
+    /// The file parses as it is; the work is pointing the window at the
+    /// real response, with `quota spec doctor` as the checklist.
+    New {
+        /// New provider id: lowercase letters, digits and dashes.
+        id: String,
+
+        /// The quota endpoint.
+        #[arg(long, value_name = "URL")]
+        url: String,
+
+        /// Short label for the status line (default: the id).
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
+
+        /// Overwrite an existing spec file.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// The same audit as `quota doctor`, spelled from the spec's side.
+    Doctor {
+        #[command(flatten)]
+        args: DoctorArgs,
     },
 }
 
@@ -838,14 +882,27 @@ pub fn run(cli: Cli) -> Result<()> {
                 )?;
                 exit_with(code);
             }
-            QuotaCommand::Doctor {
-                source,
-                fixture,
-                http_status,
+            QuotaCommand::Doctor { args }
+            | QuotaCommand::Spec {
+                cmd: SpecCommand::Doctor { args },
             } => {
-                let code = cmd_quota_doctor(&source, fixture.as_deref(), http_status, output)?;
+                let code = cmd_quota_doctor(
+                    &args.source,
+                    args.fixture.as_deref(),
+                    args.http_status,
+                    output,
+                )?;
                 exit_with(code);
             }
+            QuotaCommand::Spec {
+                cmd:
+                    SpecCommand::New {
+                        id,
+                        url,
+                        label,
+                        force,
+                    },
+            } => cmd_quota_spec_new(&id, &url, label.as_deref(), force, output)?,
         },
         Command::Config { action } => match action {
             ConfigCommand::Path => cmd_config_path()?,
