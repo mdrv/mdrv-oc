@@ -120,16 +120,57 @@ export def quota-line [] {
     } else { $text }
 }
 
+# The full offline detail block for one provider — the Quota tab's preview.
+export def quota-detail [provider: string] {
+    let out = (try {
+        cli quota status "--offline" "--format" detail $provider | complete
+    } catch { {exit_code: -1, stdout: ""} })
+    if ($out.stdout | is-empty) {
+        $"no stored reading for ($provider) (rc ($out.exit_code))"
+    } else {
+        $out.stdout
+    }
+}
+
+# One row per configured quota source for the Quota tab's table.
+export def quota-rows [] {
+    let out = (try { cli quota list "--json" | complete } catch { {exit_code: -1, stdout: ""} })
+    if ($out.exit_code != 0) { return [] }
+    try {
+        $out.stdout | from json | each {|p|
+            {
+                provider: $p.id
+                label: $p.label
+                kind: $p.kind
+                interval: $"($p.interval_secs)s"
+                warn: $"($p.warn_pct)%"
+                stop: $"($p.stop_pct)%"
+            }
+        }
+    } catch { [] }
+}
+
 # The widget tree, without `tui run`, so `tui debug` can drive it headless.
+# Two pages: the prompt Queue and the Quota board. Keys 1/2 or `[`/`]`
+# switch pages; the d/f/e/+/- actions belong to the Queue page.
 export def build [] {
-    rows
-    | tui split --vertical --sizes [1fr 1] [
-        (tui split --sizes [65 1fr] [
-            (tui table --id queue --columns [due id prompt])
-            (tui preview {|row| $row.text })
-          ])
-        (tui label --id quota (quota-line))
-      ]
+    [
+        (tui tab "Queue" [
+            (tui split --vertical --sizes [1fr 1] [
+                (tui split --sizes [65 1fr] [
+                    (tui table --id queue --columns [due id prompt])
+                    (tui preview {|row| $row.text })
+                  ])
+                (tui label --id quota (quota-line))
+              ])
+        ])
+        (tui tab "Quota" [
+            (tui split --sizes [38 1fr] [
+                (tui table --id providers --columns [provider label kind interval warn stop])
+                (tui preview {|row| quota-detail $row.provider })
+              ])
+        ])
+    ]
     | tui search --bind /
     | tui bind d {|state| cancel $state }
     | tui bind f {|state| fire-now $state }
@@ -139,9 +180,11 @@ export def build [] {
     | tui bind "-" {|state| nudge $state (-15) }
     | tui bind r {|state| rows }
     | tui bind ctrl+r {|state| rows }
-    | tui label --status "d cancel  f fire now  e edit  +/- nudge 15m  / filter  r refresh  Enter pick  q quit"
+    | tui label --status "1 Queue  2 Quota  [ ] pages · d cancel  f fire now  e edit  +/- nudge 15m  / filter  r refresh  Enter pick  q quit"
 }
 
 def main [] {
-    build | tui run --refresh 5sec {|state| rows }
+    build | tui run --refresh 5sec {|state|
+        if (($state.page? | default 0) == 1) { quota-rows } else { rows }
+    }
 }

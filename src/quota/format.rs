@@ -222,7 +222,10 @@ pub fn fmt_amount(value: f64) -> String {
     if (value - value.round()).abs() < 1e-9 {
         format!("{}", value.round())
     } else {
-        format!("{value}")
+        // Micro-credit scales produce long float tails (6.789911999…);
+        // four decimals is plenty for a status line.
+        let s = format!("{value:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
 }
 
@@ -398,6 +401,7 @@ mod tests {
         assert_eq!(fmt_pct(94.4), "94.4%");
         assert_eq!(fmt_amount(1500.0), "1500");
         assert_eq!(fmt_amount(1.5), "1.5");
+        assert_eq!(fmt_amount(6.789_911_999_999_999), "6.7899");
         assert_eq!(bar(0.0), "░░░░░░░░░░");
         assert_eq!(bar(97.0), "█████████░");
         assert_eq!(bar(150.0), "██████████");
