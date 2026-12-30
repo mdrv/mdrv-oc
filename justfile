@@ -19,6 +19,10 @@ check:
 test:
     scripts/test.sh
 
+# compile with the oldest rust the crate promises (rust-version in Cargo.toml), as ci does
+msrv:
+    cargo +$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml) check --all-targets
+
 # everything a push and a release must pass first: check, then test
 gate: check
     just test

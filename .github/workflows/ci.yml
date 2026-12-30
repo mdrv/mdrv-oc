@@ -3,7 +3,8 @@
 # x86_64+aarch64, MSVC x86_64+aarch64). Windows and macOS additionally run
 # the test suite on every push — the release job only proves it compiles
 # there, and platform-dependent behaviour (path handling, interactive
-# prompts) is worth catching early.
+# prompts) is worth catching early. A fourth job compiles with the MSRV
+# declared in Cargo.toml, so the promise there stays true.
 name: ci
 
 on:
@@ -27,11 +28,29 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - run: cargo test --workspace
+      - run: cargo clippy --all-targets -- -D warnings
 
   test-macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - run: cargo test --workspace
+      - run: cargo clippy --all-targets -- -D warnings
+
+  # rust-version in Cargo.toml is a promise; this is what keeps it.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - run: cargo check --workspace --all-targets
