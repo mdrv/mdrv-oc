@@ -204,6 +204,7 @@ if [ "$on_path" = 0 ]; then
 			read -r answer || answer=""
 			case "$answer" in
 				y | Y | yes | Yes | YES)
+					# shellcheck disable=SC2016  # $PATH must be literal in the rc line
 					printf '\n# Added by mdrv-oc installer\nexport PATH="%s:$PATH"\n' "$BINDIR" >>"$rc"
 					path_action="added"
 					;;
@@ -226,6 +227,7 @@ case "$path_action" in
 		fi
 		;;
 	manual)
+		# shellcheck disable=SC2016  # $PATH must be literal in the suggested line
 		printf '    Add mdrv-oc to your PATH by putting this in %s:\n        export PATH="%s:$PATH"\n    Then run:  mdrv-oc --help\n' "$rc" "$BINDIR"
 		;;
 esac

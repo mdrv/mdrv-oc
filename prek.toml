@@ -1,0 +1,24 @@
+# mdrv-oc's git hooks, run by prek. Every command lives in the justfile; these lines only call it.
+# See https://prek.j178.dev for what a hook may say.
+#:schema https://www.schemastore.org/prek.json
+# `prek install` in a clone makes both shims; nobody has to remember the second hook type.
+default_install_hook_types = ["pre-commit", "pre-push"]
+
+[[repos]]
+repo = "local"
+hooks = [
+  { id = "just-check", name = "just check", entry = "just check", language = "system", pass_filenames = false, stages = ["pre-commit"] },
+  { id = "tag-check", name = "tag-check", entry = "bash scripts/tag-check.sh", language = "system", pass_filenames = false, stages = ["pre-push"] },
+  { id = "just-gate", name = "just gate", entry = "just gate", language = "system", pass_filenames = false, stages = ["pre-push"] }
+]
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "check-merge-conflict" },
+  { id = "detect-private-key" },
+  { id = "check-added-large-files" },
+  { id = "check-json" },
+  { id = "check-toml" },
+  { id = "check-yaml" }
+]
