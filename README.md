@@ -367,7 +367,8 @@ stop_minutes = 5
 ### Quota configuration
 
 One TOML file (`config path` prints where; `config get/set/unset` edit it in
-place, comments preserved):
+place, comments preserved; `config edit` opens it in `$VISUAL`/`$EDITOR`,
+starts a new one from a commented skeleton, and parses it on the way out):
 
 ```sh
 mdrv-oc config set quota.warn_pct 90                     # global thresholds …

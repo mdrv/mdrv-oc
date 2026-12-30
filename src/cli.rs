@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 use mdrv_oc as oc;
 
 use crate::commands::{
-    EditArgs, Output, PromptArgs, cmd_config_get, cmd_config_path, cmd_config_set,
+    EditArgs, Output, PromptArgs, cmd_config_edit, cmd_config_get, cmd_config_path, cmd_config_set,
     cmd_config_unset, cmd_daemon, cmd_daemon_status, cmd_project_list, cmd_project_show,
     cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list, cmd_quota_check, cmd_quota_doctor,
     cmd_quota_list, cmd_quota_spec_new, cmd_quota_status, cmd_quota_test, cmd_session_export,
@@ -652,6 +652,9 @@ pub enum ConfigCommand {
         /// Dotted key such as `quota.providers.kiro.enabled`.
         key: String,
     },
+
+    /// Open the file in $VISUAL/$EDITOR and parse it on the way out.
+    Edit,
 }
 
 // ---------------------------------------------------------------------------
@@ -909,6 +912,7 @@ pub fn run(cli: Cli) -> Result<()> {
             ConfigCommand::Get { key } => cmd_config_get(&key, output)?,
             ConfigCommand::Set { key, value } => cmd_config_set(&key, &value)?,
             ConfigCommand::Unset { key } => cmd_config_unset(&key)?,
+            ConfigCommand::Edit => cmd_config_edit(output)?,
         },
         Command::Complete { what } => cmd_complete(cli.db.as_deref(), &what)?,
         Command::Daemon { once, cmd } => match cmd {

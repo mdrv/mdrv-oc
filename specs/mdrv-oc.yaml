@@ -227,6 +227,8 @@ commands:
         completion:
           positionalany:
             - ["$(mdrv-oc __complete configkeys)"]
+      - name: edit
+        description: Open the file in $VISUAL/$EDITOR and parse it on the way out
   - name: tui
     description: Open the prompt-queue console (embedded Nushell script, needs nu 0.117+)
     commands:
