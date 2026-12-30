@@ -7,11 +7,15 @@
 //     refresh ──▶ level per provider ──▶ running sessions, by provider
 //            ──▶ synthetic warn (steered) at `warn_pct`
 //            ──▶ synthetic stop + interrupt at `stop_pct`
+//            ──▶ synthetic resume (steered) once the provider is back
 //
 // Every action is deduped per (session, provider, window, reset): one warn
-// and one interrupt per window cycle, recorded in `guard.json`. The tick
-// hands back the providers currently at a fresh stop level, so scheduled
-// prompts aimed at them can be held instead of delivered (`hold_scheduled`).
+// and one interrupt per window cycle, recorded in `guard.json`. When a
+// provider drops back under `warn_pct`, its history is cleared — a session
+// the guard stopped gets one "quota is back" message, closing the loop.
+// The tick hands back the providers currently at a fresh stop level, so
+// scheduled prompts aimed at them can be held instead of delivered
+// (`hold_scheduled`).
 //
 // A synthetic message *starts* an idle session, so only sessions from
 // `GET /api/session/active` are ever touched. Sessions reach their source
@@ -42,6 +46,9 @@ const PRUNE_MS: i64 = 7 * 24 * 3600 * 1000;
 pub struct TickReport {
     /// `(provider id, label)` pairs whose fresh reading is at stop.
     pub stopped: Vec<(String, String)>,
+    /// `(session id, provider id)` pairs the guard sent a resume message
+    /// to this tick (a session it had stopped, now back under warn).
+    pub resumed: Vec<(String, String)>,
     /// `session id → canonical provider id` for every session the server
     /// listed (running or not) that carries a model.
     pub session_providers: BTreeMap<String, String>,
@@ -98,11 +105,13 @@ fn act(
         }
     }
 
-    // Canonical provider id → running sessions.
-    let mut running: BTreeMap<&str, Vec<&ServerSession>> = BTreeMap::new();
+    // Canonical provider id → running sessions. The provider ids are
+    // cloned out of `report` so the map below can hand `report` back to
+    // `resume_back` mutably.
+    let mut running: BTreeMap<String, Vec<&ServerSession>> = BTreeMap::new();
     for session in sessions.iter().filter(|s| active.contains(&s.id)) {
         if let Some(pid) = report.session_providers.get(&session.id) {
-            running.entry(pid.as_str()).or_default().push(session);
+            running.entry(pid.clone()).or_default().push(session);
         }
     }
 
@@ -118,8 +127,13 @@ fn act(
                 .stopped
                 .push((snap.provider.clone(), snap.label.clone()));
         }
-        if snap.level == Level::Ok || snap.level == Level::Unknown {
-            continue;
+        match snap.level {
+            Level::Unknown => continue,
+            Level::Ok => {
+                resume_back(state, ep, &sessions, snap, cfg, now, &mut report);
+                continue;
+            }
+            Level::Warn | Level::Stop => {}
         }
         let Some(window) = snap.primary().map(WindowRef::from) else {
             continue;
@@ -163,6 +177,13 @@ fn act(
                 snap.label,
                 format::fmt_pct(snap.pct().unwrap_or_default())
             );
+            log_action(
+                now,
+                kind,
+                &session.id,
+                &snap.provider,
+                snap.pct().unwrap_or_default(),
+            );
             if stop_wanted && let Err(e) = server::interrupt(ep, &session.id) {
                 eprintln!("✗ interrupt {} failed: {e:#}", session.id);
             }
@@ -179,10 +200,155 @@ fn act(
     Ok(report)
 }
 
+/// The provider is back under `warn_pct`: clear its guard history. A
+/// session the guard *stopped* gets one "quota is back" message, closing
+/// the stop/resume loop; warn-only history clears silently. A failed
+/// send keeps the entry, so the next tick retries.
+fn resume_back(
+    state: &mut GuardState,
+    ep: &Endpoint,
+    sessions: &[ServerSession],
+    snap: &QuotaSnapshot,
+    cfg: &Config,
+    now: i64,
+    report: &mut TickReport,
+) {
+    let keys: Vec<String> = state
+        .entries
+        .keys()
+        .filter(|key| key.split('|').nth(1) == Some(snap.provider.as_str()))
+        .cloned()
+        .collect();
+    for key in keys {
+        let action = state.entries.get(&key).map(|e| e.action.clone());
+        if action.as_deref() == Some("stop") {
+            let session_id = key.split('|').next().unwrap_or("").to_owned();
+            // Resume only main sessions that still exist: a subagent
+            // cannot continue on its own, and a closed session has
+            // nobody to wake. Either way the entry clears.
+            if let Some(session) = sessions
+                .iter()
+                .find(|s| s.id == session_id && s.parent_id.is_none())
+            {
+                let template = cfg
+                    .quota
+                    .format
+                    .get("resume")
+                    .unwrap_or(format::DEFAULT_RESUME)
+                    .to_owned();
+                let text = format::render(&template, snap, now, false);
+                if let Err(e) = server::synthetic(ep, &session.id, &text) {
+                    eprintln!("✗ resume {} failed: {e:#}", session.id);
+                    continue; // keep the entry — retried on the next tick
+                }
+                eprintln!(
+                    "✅ resumed {} ({}) — {} {}%",
+                    session.title.as_deref().unwrap_or(session.id.as_str()),
+                    snap.provider,
+                    snap.label,
+                    format::fmt_pct(snap.pct().unwrap_or_default())
+                );
+                log_action(
+                    now,
+                    "resume",
+                    &session.id,
+                    &snap.provider,
+                    snap.pct().unwrap_or_default(),
+                );
+                report
+                    .resumed
+                    .push((session.id.clone(), snap.provider.clone()));
+            }
+        }
+        state.entries.remove(&key);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The guard's own log: one line per action, `<state>/guard.log`
+// ---------------------------------------------------------------------------
+
+/// Rotate under half a megabyte; the previous file becomes `guard.log.1`.
+const LOG_MAX: u64 = 512 * 1024;
+
+/// Append one action line. Best-effort: a broken log never breaks a tick
+/// or a guard action, so the caller ignores the result. Under `cfg(test)`
+/// the shared state dir stays untouched — [`Self::log_action_at`] is the
+/// testable core.
+fn log_action(now: i64, kind: &str, session_id: &str, provider: &str, pct: f64) {
+    #[cfg(test)]
+    {
+        let _ = (now, kind, session_id, provider, pct);
+    }
+    #[cfg(not(test))]
+    if let Ok(dir) = state_dir() {
+        log_action_at(&dir, now, kind, session_id, provider, pct);
+    }
+}
+
+/// The real append, pointed at an explicit dir so tests can isolate it.
+fn log_action_at(
+    dir: &Path,
+    now: i64,
+    kind: &str,
+    session_id: &str,
+    provider: &str,
+    pct: f64,
+) {
+    let path = dir.join("guard.log");
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > LOG_MAX
+    {
+        let _ = std::fs::rename(&path, path.with_extension("log.1"));
+    }
+    let line = match jiff::Timestamp::from_millisecond(now) {
+        Ok(ts) => format!("{ts}\t{kind}\t{session_id}\t{provider}\t{pct:.1}\n"),
+        Err(_) => format!("{now}\t{kind}\t{session_id}\t{provider}\t{pct:.1}\n"),
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+}
+
+/// The last `n` lines of the guard log, oldest first, as
+/// `(time, kind, session id, provider, pct)` tuples.
+pub fn read_log(n: usize) -> Vec<(String, String, String, String, String)> {
+    let Ok(dir) = state_dir() else {
+        return Vec::new();
+    };
+    read_log_at(&dir.join("guard.log"), n)
+}
+
+/// [`read_log`] against an explicit file.
+fn read_log_at(path: &Path, n: usize) -> Vec<(String, String, String, String, String)> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..]
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            Some((
+                parts.next()?.to_owned(),
+                parts.next()?.to_owned(),
+                parts.next()?.to_owned(),
+                parts.next()?.to_owned(),
+                parts.next().unwrap_or("").to_owned(),
+            ))
+        })
+        .collect()
+}
+
 /// One dedupe entry per (session, provider, window, reset): the reset
 /// timestamp in the key means a new window cycle warns again.
-fn dedupe_key(session: &ServerSession, provider: &str, window: &WindowRef) -> String {
-    format!(
+fn dedupe_key(session: &ServerSession, provider: &str, window: &WindowRef) -> String {    format!(
         "{}|{}|{}|{}",
         session.id,
         provider,
@@ -552,5 +718,151 @@ mod tests {
         pruned.prune(now_ms() + PRUNE_MS + 1);
         assert!(pruned.entries.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stopped_session_is_resumed_once_the_quota_is_back() {
+        let mock = mock();
+        let cfg = Config::default();
+        let mut state = GuardState {
+            schema: SCHEMA,
+            entries: BTreeMap::from([(
+                "ses_1|zai-coding-plan|5h|1798616886541".to_owned(),
+                GuardEntry {
+                    action: "stop".into(),
+                    pct: 99.4,
+                    at_ms: now_ms() - 1_000,
+                },
+            )]),
+        };
+        let snapshots = vec![snap(10.0)];
+        let report = act(&mut state, &ep(&mock), &cfg, &snapshots).unwrap();
+        assert_eq!(
+            report.resumed,
+            vec![("ses_1".to_owned(), "zai-coding-plan".to_owned())]
+        );
+        assert_eq!(hits(&mock, "post /api/session/ses_1/synthetic"), 1);
+        assert!(state.entries.is_empty(), "{:?}", state.entries);
+        let sent = mock
+            .requests()
+            .into_iter()
+            .find(|r| r.contains("post /api/session/ses_1/synthetic"))
+            .unwrap();
+        assert!(sent.contains("quota is back"), "{sent}");
+        // The history is cleared, so nothing more is sent: a second pass
+        // on the same healthy reading stays quiet.
+        act(&mut state, &ep(&mock), &cfg, &snapshots).unwrap();
+        assert_eq!(hits(&mock, "post /api/session/ses_1/synthetic"), 1);
+    }
+
+    #[test]
+    fn warn_history_clears_silently_when_the_quota_is_back() {
+        let mock = mock();
+        let cfg = Config::default();
+        let mut state = GuardState {
+            schema: SCHEMA,
+            entries: BTreeMap::from([
+                (
+                    "ses_1|zai-coding-plan|5h|1798616886541".to_owned(),
+                    GuardEntry { action: "warn".into(), pct: 97.5, at_ms: now_ms() - 1_000 },
+                ),
+                (
+                    "ses_1|zai-coding-plan|5h|0".to_owned(),
+                    GuardEntry { action: "warn".into(), pct: 98.0, at_ms: now_ms() - 2_000 },
+                ),
+            ]),
+        };
+        let snapshots = vec![snap(10.0)];
+        act(&mut state, &ep(&mock), &cfg, &snapshots).unwrap();
+        // No message for a warn-only history.
+        assert_eq!(hits(&mock, "post /api/session/ses_1/synthetic"), 0);
+        assert!(state.entries.is_empty());
+    }
+
+    #[test]
+    fn a_stopped_subagent_clears_without_a_resume_message() {
+        let mock = mock();
+        let cfg = Config::default();
+        let mut state = GuardState {
+            schema: SCHEMA,
+            entries: BTreeMap::from([(
+                "ses_2|zai-coding-plan|5h|1798616886541".to_owned(),
+                GuardEntry {
+                    action: "stop".into(),
+                    pct: 99.4,
+                    at_ms: now_ms() - 1_000,
+                },
+            )]),
+        };
+        let snapshots = vec![snap(10.0)];
+        let report = act(&mut state, &ep(&mock), &cfg, &snapshots).unwrap();
+        assert_eq!(report.resumed, Vec::<(String, String)>::new());
+        assert_eq!(hits(&mock, "synthetic"), 0);
+        assert!(state.entries.is_empty());
+    }
+
+    #[test]
+    fn a_failed_resume_keeps_the_entry_for_the_next_tick() {
+        // No synthetic route for ses_3: posting there fails.
+        let mock = mock();
+        let cfg = Config::default();
+        let mut state = GuardState {
+            schema: SCHEMA,
+            entries: BTreeMap::from([(
+                "ses_3|zai-coding-plan|5h|1798616886541".to_owned(),
+                GuardEntry {
+                    action: "stop".into(),
+                    pct: 99.4,
+                    at_ms: now_ms() - 1_000,
+                },
+            )]),
+        };
+        let snapshots = vec![snap(10.0)];
+        let report = act(&mut state, &ep(&mock), &cfg, &snapshots).unwrap();
+        assert_eq!(report.resumed, Vec::<(String, String)>::new());
+        assert_eq!(state.entries.len(), 1, "the entry must survive");
+    }
+
+    #[test]
+    fn the_action_log_round_trips_and_rotates() {
+        let dir = std::env::temp_dir().join(format!("mdrv-oc-guard-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        log_action_at(&dir, now_ms(), "warn", "ses_x", "zai-coding-plan", 97.5);
+        log_action_at(&dir, now_ms(), "resume", "ses_x", "zai-coding-plan", 10.0);
+        let log = read_log_at(&dir.join("guard.log"), 5);
+        assert_eq!(log.len(), 2);
+        assert_eq!((log[0].1.as_str(), log[0].3.as_str()), ("warn", "zai-coding-plan"));
+        assert_eq!(log[1].1, "resume");
+        assert_eq!(read_log_at(&dir.join("guard.log"), 1).len(), 1);
+
+        // Over the rotation size, the next line moves the old file aside.
+        std::fs::write(dir.join("guard.log"), vec![b'x'; LOG_MAX as usize + 1]).unwrap();
+        log_action_at(&dir, now_ms(), "stop", "ses_y", "openkodo", 100.0);
+        assert!(dir.join("guard.log.1").exists());
+        assert_eq!(read_log_at(&dir.join("guard.log"), 5).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_level_touches_no_history() {        let mock = mock();
+        let cfg = Config::default();
+        let mut state = GuardState {
+            schema: SCHEMA,
+            entries: BTreeMap::from([(
+                "ses_1|zai-coding-plan|5h|1798616886541".to_owned(),
+                GuardEntry {
+                    action: "stop".into(),
+                    pct: 99.4,
+                    at_ms: now_ms() - 1_000,
+                },
+            )]),
+        };
+        let unknown = QuotaSnapshot::empty("zai-coding-plan", "GLM");
+        let snapshots = vec![unknown];
+        act(&mut state, &ep(&mock), &cfg, &snapshots).unwrap();
+        assert_eq!(hits(&mock, "synthetic"), 0);
+        assert_eq!(state.entries.len(), 1);
     }
 }

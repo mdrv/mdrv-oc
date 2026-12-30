@@ -19,13 +19,14 @@
 // dropped one.
 // ===========================================================================
 
-use crate::commands::util::{Output, prompt_line};
-use anyhow::{Context, Result, bail};
+use crate::commands::util::{prompt_line, Output};
+use anyhow::{bail, Context, Result};
 use mdrv_oc as oc;
 use mdrv_oc::config::Config;
 use mdrv_oc::quota::guard;
 use mdrv_oc::schedule::{self, Job, JobState, ModelRef, Queue};
 use mdrv_oc::server::{self, Endpoint, ServerSession};
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
 
@@ -773,16 +774,15 @@ pub(crate) fn cmd_session_list_server(
         Some(dir) => server::sessions_in(&ep, dir, limit)?,
         None => server::sessions(&ep, limit)?,
     };
-    let payload = serde_json::json!(
-        list.iter()
-            .map(|s| serde_json::json!({
-                "id": s.id,
-                "title": s.title,
-                "directory": s.directory,
-                "updated_ms": s.updated_ms,
-            }))
-            .collect::<Vec<_>>()
-    );
+    let payload = serde_json::json!(list
+        .iter()
+        .map(|s| serde_json::json!({
+            "id": s.id,
+            "title": s.title,
+            "directory": s.directory,
+            "updated_ms": s.updated_ms,
+        }))
+        .collect::<Vec<_>>());
     output.emit(&payload, || {
         if list.is_empty() {
             println!("(no sessions)");
@@ -840,6 +840,97 @@ pub(crate) fn cmd_daemon(once: bool) -> Result<()> {
         }
         std::thread::sleep(Duration::from_secs(20));
     }
+}
+
+/// `daemon status` — is the daemon running, what does the queue hold, and
+/// what has the quota guard been doing lately.
+pub(crate) fn cmd_daemon_status(out: Output) -> Result<()> {
+    let running = schedule::daemon_running();
+    let dir = schedule::data_dir()?;
+    let (counts, next) = oc::schedule::Queue::with_locked(|q| {
+        let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut next: Option<(String, i64, String)> = None;
+        for job in &q.jobs {
+            *counts.entry(job.state_str()).or_default() += 1;
+            if job.state == oc::schedule::JobState::Pending
+                && next.as_ref().is_none_or(|(_, due, _)| job.due_ms < *due)
+            {
+                next = Some((
+                    job.id.clone(),
+                    job.due_ms,
+                    job.text.lines().next().unwrap_or("").to_owned(),
+                ));
+            }
+        }
+        Ok((counts, next))
+    })?;
+    let guard: Vec<(String, String, String, String, String)> = oc::quota::guard::read_log(5);
+
+    out.emit(
+        &serde_json::json!({
+            "daemon_running": running,
+            "data_dir": dir.display().to_string(),
+            "jobs": counts,
+            "next_due": next.as_ref().map(|(id, due, text)| serde_json::json!({
+                "id": id,
+                "due_ms": due,
+                "text": text,
+            })),
+            "guard": guard.iter().map(|(time, kind, session, provider, pct)| serde_json::json!({
+                "time": time,
+                "action": kind,
+                "session": session,
+                "provider": provider,
+                "pct": pct,
+            })).collect::<Vec<_>>(),
+        }),
+        || {
+            println!(
+                "{}",
+                if running {
+                    "daemon: running"
+                } else {
+                    "daemon: not running"
+                }
+            );
+            println!("data dir: {}", dir.display());
+            let order = ["pending", "delivering", "delivered", "failed"];
+            let parts: Vec<String> = order
+                .iter()
+                .filter_map(|k| counts.get(*k).map(|n| format!("{n} {k}")))
+                .collect();
+            println!(
+                "queue: {}",
+                if parts.is_empty() {
+                    "empty".to_owned()
+                } else {
+                    parts.join(", ")
+                }
+            );
+            match &next {
+                Some((id, due, text)) => {
+                    let clock = jiff::Timestamp::from_millisecond(*due)
+                        .ok()
+                        .map(|ts| {
+                            ts.to_zoned_datetime(jiff::ZonedDateTime::now().time_zone().clone())
+                        })
+                        .map(|z| z.strftime("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_else(|| format!("{due}ms"));
+                    println!("next due: {id} at {clock} — {text}");
+                }
+                None => println!("next due: nothing pending"),
+            }
+            if guard.is_empty() {
+                println!("guard: no actions logged yet");
+            } else {
+                println!("guard (last {}):", guard.len());
+                for (time, kind, session, provider, pct) in &guard {
+                    println!("  {time}  {kind:<7} {session}  {provider}  {pct}%");
+                }
+            }
+        },
+    );
+    Ok(())
 }
 
 /// One pass: fire everything due, then persist the outcomes.

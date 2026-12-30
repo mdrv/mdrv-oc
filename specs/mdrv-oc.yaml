@@ -130,6 +130,9 @@ commands:
     description: Run the prompt-scheduler daemon in the foreground
     flags:
       --once: Fire due prompts once and exit
+    commands:
+      - name: status
+        description: Whether the daemon is running, what its queue holds, what the guard did
   - name: project
     description: Inspect projects
     commands:
@@ -181,6 +184,13 @@ commands:
             spec: ["$files([.toml])"]
             fixture: ["$files"]
             color: ["auto", "always", "never"]
+  - name: doctor
+    description: Audit a spec against a live fetch or a recorded response, path by path
+    completion:
+      positional: ["$(mdrv-oc __complete providers)"]
+      flag:
+        fixture: ["$files"]
+        http-status=: HTTP status to report for --fixture (default 200)
   - name: config
     description: Read or edit mdrv-oc's own TOML configuration
     commands:

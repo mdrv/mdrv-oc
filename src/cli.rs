@@ -18,12 +18,12 @@ use clap::{Parser, Subcommand};
 use mdrv_oc as oc;
 
 use crate::commands::{
-    EditArgs, Output, PromptArgs, cmd_config_get, cmd_config_path, cmd_config_set,
-    cmd_config_unset, cmd_daemon, cmd_project_list, cmd_project_show, cmd_prompt_cancel,
-    cmd_prompt_edit, cmd_prompt_list, cmd_quota_check, cmd_quota_list, cmd_quota_status,
+    cmd_config_get, cmd_config_path, cmd_config_set, cmd_config_unset, cmd_daemon,
+    cmd_daemon_status, cmd_project_list, cmd_project_show, cmd_prompt_cancel, cmd_prompt_edit,
+    cmd_prompt_list, cmd_quota_check, cmd_quota_doctor, cmd_quota_list, cmd_quota_status,
     cmd_quota_test, cmd_session_export, cmd_session_import, cmd_session_inspect, cmd_session_list,
     cmd_session_list_server, cmd_session_move, cmd_session_prompt, cmd_session_show,
-    cmd_session_sync, cmd_tui, cmd_tui_extract, first_line, open_db,
+    cmd_session_sync, cmd_tui, cmd_tui_extract, first_line, open_db, EditArgs, Output, PromptArgs,
 };
 
 // ---------------------------------------------------------------------------
@@ -113,6 +113,9 @@ pub enum Command {
         /// Fire due prompts once and exit (no watch loop).
         #[arg(long)]
         once: bool,
+
+        #[command(subcommand)]
+        cmd: Option<DaemonCommand>,
     },
 
     /// Open the prompt-queue console — the Nushell script embedded in this
@@ -455,6 +458,13 @@ pub enum PromptCommand {
     },
 }
 
+/// `mdrv-oc daemon <subcommand>` — none means run the daemon.
+#[derive(Debug, clap::Subcommand)]
+pub enum DaemonCommand {
+    /// Whether the daemon is running, what its queue holds, what the guard did.
+    Status,
+}
+
 /// When `--color` should paint. `auto` follows the terminal and $NO_COLOR.
 #[derive(clap::ValueEnum, Debug, Clone, Copy)]
 pub enum ColorChoice {
@@ -542,6 +552,32 @@ pub enum QuotaCommand {
         /// When to colour the output: auto, always or never.
         #[arg(long, value_name = "WHEN", default_value = "auto")]
         color: ColorChoice,
+    },
+
+    /// Audit a spec against a real fetch (or a recorded response): every
+    /// path the spec declares is checked against the body, path by path,
+    /// plus the verdict of a full interpretation. The tool for writing or
+    /// debugging a provider spec.
+    ///
+    /// SOURCE is a provider id (or unique prefix), an alias, or a path to
+    /// a spec TOML file. Exit code: 0 the response filled the spec, 1 the
+    /// spec failed against this response.
+    Doctor {
+        /// Provider id, alias, or spec file path.
+        source: String,
+
+        /// Audit this recorded response body instead of fetching.
+        #[arg(long, value_name = "FILE")]
+        fixture: Option<PathBuf>,
+
+        /// HTTP status to report for --fixture.
+        #[arg(
+            long,
+            value_name = "STATUS",
+            default_value_t = 200,
+            requires = "fixture"
+        )]
+        http_status: u16,
     },
 }
 
@@ -801,6 +837,14 @@ pub fn run(cli: Cli) -> Result<()> {
                 )?;
                 exit_with(code);
             }
+            QuotaCommand::Doctor {
+                source,
+                fixture,
+                http_status,
+            } => {
+                let code = cmd_quota_doctor(&source, fixture.as_deref(), http_status, output)?;
+                exit_with(code);
+            }
         },
         Command::Config { action } => match action {
             ConfigCommand::Path => cmd_config_path()?,
@@ -809,7 +853,10 @@ pub fn run(cli: Cli) -> Result<()> {
             ConfigCommand::Unset { key } => cmd_config_unset(&key)?,
         },
         Command::Complete { what } => cmd_complete(cli.db.as_deref(), &what)?,
-        Command::Daemon { once } => cmd_daemon(once)?,
+        Command::Daemon { once, cmd } => match cmd {
+            Some(DaemonCommand::Status) => cmd_daemon_status(output)?,
+            None => cmd_daemon(once)?,
+        },
         Command::Tui { cmd } => match cmd {
             None => exit_with(cmd_tui(None)?),
             Some(TuiCommand::Extract { path, force }) => cmd_tui_extract(path, force)?,

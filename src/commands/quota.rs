@@ -9,14 +9,16 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 
+use mdrv_oc as oc;
 use mdrv_oc::config::{self, Config};
 use mdrv_oc::quota::format as fmt;
 use mdrv_oc::quota::snapshot::{QuotaSnapshot, Store};
 use mdrv_oc::quota::source::{self, Source};
 use mdrv_oc::quota::spec::{Credential, Spec};
 use mdrv_oc::schedule::now_ms;
+use serde_json::json;
 
 use super::Output;
 
@@ -296,4 +298,147 @@ pub(crate) fn cmd_quota_test(
         }
     });
     Ok(snap.level.exit_code())
+}
+
+// ---------------------------------------------------------------------------
+// doctor
+// ---------------------------------------------------------------------------
+
+/// `quota doctor SOURCE [--fixture FILE --http-status N]` — audit a spec
+/// against a live fetch (or a recorded response) path by path. Exit 0 when
+/// the response fills the spec, 1 when it does not.
+pub(crate) fn cmd_quota_doctor(
+    query: &str,
+    fixture: Option<&Path>,
+    http_status: u16,
+    out: Output,
+) -> Result<i32> {
+    let cfg = Config::load()?;
+    let config_path = config::config_path()?;
+    let (spec, origin) = resolve_spec(&cfg, &config_path, query)?;
+
+    let (status, body, credential_note) = if let Some(path) = fixture {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("could not read the fixture {}", path.display()))?;
+        (
+            http_status,
+            text,
+            "fixture (no credential was read)".to_owned(),
+        )
+    } else {
+        let found = oc::quota::credential::resolve(&spec, true)?;
+        let note = format!("{} (key kept secret)", found.origin);
+        let request = source::request_for(&spec, found.key.expose())
+            .map_err(|e| anyhow!("the spec could not build a request: {e}"))?;
+        let response = oc::http::send(&request)?;
+        (response.status, response.body, note)
+    };
+
+    let parsed_body: Option<serde_json::Value> = serde_json::from_str(&body).ok();
+    let rows = parsed_body
+        .as_ref()
+        .map(|v| spec.audit(v, status))
+        .unwrap_or_default();
+    let verdict = spec.interpret(status, &body);
+    let ok = verdict.is_ok();
+
+    let payload = json!({
+        "spec": {
+            "id": spec.id,
+            "label": spec.label,
+            "defined_in": origin,
+            "interval_secs": spec.interval_secs,
+        },
+        "request": {
+            "method": spec.request.method,
+            "url": spec.request.url,
+            "timeout_secs": spec.request.timeout_secs,
+            "credential": credential_note,
+        },
+        "http_status": status,
+        "rows": rows,
+        "ok": ok,
+        "exhausted": verdict.as_ref().map(|p| p.exhausted).unwrap_or(false),
+        "windows_read": verdict.as_ref().map(|p| p.windows.len()).unwrap_or(0),
+        "message": verdict.as_ref().err().map(|f| f.message.clone()),
+        "warnings": verdict.as_ref().map(|p| p.warnings.clone()).unwrap_or_default(),
+    });
+    out.emit(&payload, || {
+        println!("spec      {} ({}) — {}", spec.id, spec.label, origin);
+        println!(
+            "request   {} {} (timeout {}s)",
+            spec.request.method, spec.request.url, spec.request.timeout_secs
+        );
+        println!("credential {credential_note}");
+        println!("http      {status}");
+        if parsed_body.is_none() {
+            println!("body      not JSON — the audit has nothing to walk");
+        }
+        println!(
+            "audit     {} path(s) checked, {} failed",
+            rows.len(),
+            rows.iter().filter(|r| !r.ok).count()
+        );
+        for row in &rows {
+            let mark = if row.ok { "✓" } else { "✗" };
+            println!("  {mark} {:<24} {:<26} {}", row.what, row.path, row.note);
+        }
+        match verdict {
+            Ok(parsed) => {
+                let exhausted = if parsed.exhausted {
+                    " · exhausted"
+                } else {
+                    ""
+                };
+                println!(
+                    "verdict   ok — {} window(s) read{exhausted}",
+                    parsed.windows.len()
+                );
+                for window in &parsed.windows {
+                    println!(
+                        "  · {} {}{}",
+                        window.name,
+                        fmt::fmt_pct(window.used_pct),
+                        window
+                            .resets_at_ms
+                            .map(|ms| format!(" · resets {}", fmt::fmt_clock(ms)))
+                            .unwrap_or_default()
+                    );
+                }
+                for warning in &parsed.warnings {
+                    println!("  ⚠ {warning}");
+                }
+            }
+            Err(failed) => {
+                println!("verdict   failed — {}", failed.message);
+            }
+        }
+    });
+    Ok(if ok { 0 } else { 1 })
+}
+
+/// What `SOURCE` means: a configured source id/alias/prefix, else a path
+/// to a spec file. Returns the spec and where it came from.
+fn resolve_spec(cfg: &Config, config_path: &Path, query: &str) -> Result<(Spec, String)> {
+    let sources = source::load(cfg, config_path)?;
+    if let Ok(selected) = source::select(&sources, &[query.to_owned()]) {
+        return match selected.first() {
+            Some(Source::Spec(spec)) => {
+                let origin = match &spec.defined_in {
+                    Some(path) => format!("file {}", path.display()),
+                    None => "built into this mdrv-oc".to_owned(),
+                };
+                Ok((spec.as_ref().clone(), origin))
+            }
+            Some(_) => bail!("{query} is a command plugin — a doctor needs a declarative spec"),
+            None => bail!("{query} matched nothing"),
+        };
+    }
+    let path = Path::new(query);
+    let text = std::fs::read_to_string(path).with_context(|| {
+        format!("no provider matches {query:?} and {query} is not a readable spec file")
+    })?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(query);
+    let spec = Spec::parse(&text, stem)?;
+    Ok((spec, format!("file {}", path.display())))
 }

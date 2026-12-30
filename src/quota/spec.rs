@@ -777,6 +777,226 @@ fn text_of(value: &Value) -> Option<String> {
     value.as_f64().map(|n| format!("{n}"))
 }
 
+// ---------------------------------------------------------------------------
+// Audit (`mdrv-oc quota doctor`): does every spec path see real data?
+// ---------------------------------------------------------------------------
+
+/// One doctor finding: a spec path checked against a response body.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AuditRow {
+    /// What was checked, e.g. `window 5h: used_pct` or `plan`.
+    pub what: String,
+    /// The spec path involved; empty for constant rows.
+    pub path: String,
+    pub ok: bool,
+    /// What the body actually held (response data only — never credentials).
+    pub note: String,
+}
+
+impl Spec {
+    /// Walk every path in the spec against a parsed response body. The
+    /// verdict and formatting stay with the caller; this only answers
+    /// "does this path see data, and does it look like what we expect?".
+    /// The status matters: paths that are only consulted on failures
+    /// (`error_message`, `exhausted`) are information on a 2xx body.
+    pub fn audit(&self, body: &Value, http_status: u16) -> Vec<AuditRow> {
+        let success = (200..300).contains(&http_status);
+        let mut rows = Vec::new();
+        if let Some(condition) = &self.success {
+            let found = path::get(body, &condition.path);
+            rows.push(AuditRow {
+                what: "success".into(),
+                path: condition.path.clone(),
+                ok: found.is_some(),
+                note: match found {
+                    None => "no such path".into(),
+                    Some(v) if path::values_equal(v, &condition.equals) => {
+                        format!("matches `equals` ({v})")
+                    }
+                    Some(v) => format!("resolves to {v}, which does not match `equals`"),
+                },
+            });
+        }
+        if let Some(p) = &self.error_message {
+            let found = path::get(body, p);
+            let (ok, note) = match found {
+                Some(v) => (true, format!("would read as {v}")),
+                None if success => (true, "absent here — only consulted when the call fails".into()),
+                None => (false, "no such path (the call failed, and this found nothing)".into()),
+            };
+            rows.push(AuditRow {
+                what: "error_message".into(),
+                path: p.clone(),
+                ok,
+                note,
+            });
+        }
+        if let Some(field) = &self.plan {
+            let found = path::get(body, &field.path);
+            rows.push(AuditRow {
+                what: "plan".into(),
+                path: field.path.clone(),
+                ok: found.map(text_of).is_some(),
+                note: found
+                    .map(text_of)
+                    .map(|t| format!("plan reads as {t:?}"))
+                    .unwrap_or_else(|| "no such path (or not text)".into()),
+            });
+        }
+        for window in &self.windows {
+            self.audit_window(body, window, &mut rows);
+        }
+        for rule in &self.exhausted {
+            let (Some(rule_path), Some(equals)) = (&rule.path, &rule.equals) else {
+                continue; // http_status-only rules have nothing to resolve
+            };
+            let found = path::get(body, rule_path);
+            let (ok, note) = match found {
+                Some(v) if path::values_equal(v, equals) => (
+                    true,
+                    "resolves and matches — the provider reports exhaustion".into(),
+                ),
+                Some(v) => (
+                    true,
+                    format!("resolves to {v}, which does not match `equals`"),
+                ),
+                None if success => (true, "absent here — the rule would not trigger".into()),
+                None => (false, "no such path (on a failing response!)".into()),
+            };
+            rows.push(AuditRow {
+                what: "exhausted".into(),
+                path: rule_path.clone(),
+                ok,
+                note,
+            });
+        }
+        rows
+    }
+
+    /// The audit rows for one `[[windows]]` entry.
+    fn audit_window(&self, body: &Value, window: &Window, rows: &mut Vec<AuditRow>) {
+        let what = |part: &str| format!("window {}: {part}", window.name);
+        if let Some(base) = &window.base {
+            let count = count_matches(body, base);
+            rows.push(AuditRow {
+                what: what("base"),
+                path: base.path.clone(),
+                ok: count > 0,
+                note: match count {
+                    0 => "no element matched the `where` filter".into(),
+                    1 => "1 element matched".into(),
+                    n => format!("{n} elements matched"),
+                },
+            });
+        }
+        let scale = window.scale.unwrap_or(1.0);
+        match &window.used_pct {
+            UsedPct::Path(p) => {
+                let found = path::get(body, p);
+                rows.push(number_row(
+                    what("used_pct"),
+                    p,
+                    found,
+                    found.and_then(path::number),
+                ));
+            }
+            UsedPct::Expr(expr) => {
+                for (name, var) in &expr.vars {
+                    match var {
+                        Var::Const(value) => rows.push(AuditRow {
+                            what: what(&format!("var {name}")),
+                            path: String::new(),
+                            ok: true,
+                            note: format!("constant {value}"),
+                        }),
+                        Var::Path(p) => {
+                            let found = path::get(body, p);
+                            rows.push(number_row(
+                                what(&format!("var {name}")),
+                                p,
+                                found,
+                                found.and_then(path::number),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for (part, spec_path) in [("used", &window.used), ("limit", &window.limit)] {
+            if let Some(p) = spec_path {
+                let found = path::get(body, p);
+                rows.push(number_row(
+                    what(part),
+                    p,
+                    found,
+                    found.and_then(path::number).map(|n| n * scale),
+                ));
+            }
+        }
+        if let Some(resets) = &window.resets_at {
+            let found = path::get(body, &resets.path);
+            let (ok, note) = match found {
+                None => (true, "absent (optional — the window just has no reset)".into()),
+                Some(v) if resets.unit == Unit::Iso8601 => {
+                    let parses = v
+                        .as_str()
+                        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                        .is_some();
+                    (
+                        parses,
+                        if parses {
+                            format!("parses as RFC 3339 ({v})")
+                        } else {
+                            format!("not an RFC 3339 value: {v}")
+                        },
+                    )
+                }
+                Some(v) => match path::number(v) {
+                    Some(n) => (true, format!("number {n} ({} → ms)", resets.unit.as_str())),
+                    None => (false, format!("not a number: {v}")),
+                },
+            };
+            rows.push(AuditRow {
+                what: what("resets_at"),
+                path: resets.path.clone(),
+                ok,
+                note,
+            });
+        }
+    }
+}
+
+/// An audit row for a path expected to hold a number. `scaled` is the
+/// number after the window's `scale` (1.0 when none is set).
+fn number_row(what: String, spec_path: &str, found: Option<&Value>, scaled: Option<f64>) -> AuditRow {
+    AuditRow {
+        what,
+        path: spec_path.to_owned(),
+        ok: scaled.is_some(),
+        note: match (found, scaled) {
+            (_, Some(n)) => format!("number {n}"),
+            (Some(v), None) => format!("resolves to {v}, which is not a number"),
+            (None, _) => "no such path".to_owned(),
+        },
+    }
+}
+
+/// How many array elements at `base.path` satisfy the `where` filter.
+fn count_matches(root: &Value, base: &Base) -> usize {
+    match path::get(root, &base.path) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter(|item| {
+                base.filter
+                    .iter()
+                    .all(|(key, want)| item.get(key).is_some_and(|got| path::values_equal(got, want)))
+            })
+            .count(),
+        Some(_) => 1,
+        None => 0,
+    }
+}
+
 /// First `max` characters of a body on one line — for error messages.
 pub fn snippet(body: &str) -> String {
     const MAX: usize = 200;
@@ -1087,6 +1307,44 @@ resets_at = { path = "when", unit = "iso8601" }
             .find(|w| w.name == "b")
             .unwrap()
             .used_pct
+    }
+
+    #[test]
+    fn audit_answers_path_by_path() {
+        let body: Value = serde_json::from_str(ZALERIS_BALANCE).unwrap();
+        let rows = builtin("zaleris").audit(&body, 200);
+        assert!(rows.iter().all(|r| r.ok), "rows: {rows:?}");
+        let row = |what: &str| {
+            rows.iter()
+                .find(|r| r.what == what)
+                .unwrap_or_else(|| panic!("no row {what}"))
+        };
+        assert_eq!(row("window daily: var plan").note, "number 6000000000");
+        assert_eq!(row("window daily: resets_at").path, "resets_at");
+        assert_eq!(row("exhausted").path, "error.code");
+
+        // A variable that stops being a number fails its own row, and the
+        // rows that do not depend on it stay green.
+        let mut broken = body.clone();
+        broken["plan_daily_micro"] = json!("not-a-number");
+        let rows = builtin("zaleris").audit(&broken, 200);
+        assert!(!rows.iter().find(|r| r.what == "window daily: var plan").unwrap().ok);
+        assert!(rows.iter().find(|r| r.what == "window daily: used").unwrap().ok);
+
+        // A window that does not apply to this plan is flagged, not hidden.
+        let zai: Value = serde_json::from_str(ZAI_LITE).unwrap();
+        let rows = builtin("zai-coding-plan").audit(&zai, 200);
+        let base = rows
+            .iter()
+            .filter(|r| r.what.starts_with("window 5h: base"))
+            .count();
+        assert_eq!(base, 2); // TOKENS_LIMIT and CREDIT_LIMIT alternatives
+        let credit = rows
+            .iter()
+            .find(|r| r.what == "window 7d: base")
+            .unwrap();
+        assert!(!credit.ok);
+        assert!(credit.note.contains("no element matched"));
     }
 
     #[test]

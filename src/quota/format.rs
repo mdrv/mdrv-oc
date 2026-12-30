@@ -28,6 +28,10 @@ pub const DEFAULT_WARN: &str = "⚠ {label} quota is at {pct}{reset_in}: about t
 
 pub const DEFAULT_STOP: &str = "⏹ {label} quota is {exhausted} ({pct}). Stop now: no further tool calls or edits. Leave the work in a consistent state and report what is done and what remains.";
 
+/// Sent once to a session the guard stopped, when the provider is back
+/// under `warn_pct` again.
+pub const DEFAULT_RESUME: &str = "✅ {label} quota is back ({pct} used, resets {reset_in}). You may continue where you left off.";
+
 /// Every placeholder a template may use.
 pub const PLACEHOLDERS: &[&str] = &[
     "label",
@@ -408,7 +412,7 @@ mod tests {
 
     #[test]
     fn templates_validate_and_render_end_to_end() {
-        for t in [DEFAULT_LINE, DEFAULT_DETAIL, DEFAULT_WARN, DEFAULT_STOP] {
+        for t in [DEFAULT_LINE, DEFAULT_DETAIL, DEFAULT_WARN, DEFAULT_STOP, DEFAULT_RESUME] {
             validate(t).unwrap();
         }
         assert_eq!(

@@ -15,7 +15,7 @@
 //
 // Layout:
 //   [quota]                 interval_secs, warn_pct, stop_pct, spec_dir
-//   [quota.format]          text templates: line, detail, warn, stop
+//   [quota.format]          text templates: line, detail, warn, stop, resume
 //   [quota.providers.<id>]  per-provider overrides, `enabled = false`
 //   [quota.commands.<id>]   command plugins (a program printing a snapshot)
 // ===========================================================================
@@ -192,6 +192,8 @@ pub struct Format {
     pub warn: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
 }
 
 impl Format {
@@ -201,6 +203,7 @@ impl Format {
             "detail" => self.detail.as_deref(),
             "warn" => self.warn.as_deref(),
             "stop" => self.stop.as_deref(),
+            "resume" => self.resume.as_deref(),
             _ => None,
         }
     }

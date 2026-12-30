@@ -269,7 +269,12 @@ fn fetch_spec(spec: &Spec, use_server: bool) -> std::result::Result<Reading, Str
 }
 
 /// The request a spec describes, with the key in its header.
-fn request_for(spec: &Spec, key: &str) -> std::result::Result<crate::http::Request, String> {
+/// The HTTP request a spec would send, with `{key}` substituted. Public
+/// for `quota doctor`, which re-uses the spec's own request building.
+pub fn request_for(
+    spec: &Spec,
+    key: &str,
+) -> std::result::Result<crate::http::Request, String> {
     let mut headers: Vec<(String, String)> = spec
         .request
         .headers
