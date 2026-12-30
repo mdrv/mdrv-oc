@@ -562,6 +562,8 @@ mod tests {
         assert_eq!(fetched.interval_secs, 60);
     }
 
+    /// Drives a real `sh` — unix only; Windows runners have no `sh` on PATH.
+    #[cfg(unix)]
     #[test]
     fn a_plugin_snapshot_is_normalised() {
         let plugin = CommandSource {
@@ -626,6 +628,22 @@ mod tests {
             "sh did not finish within 0.3s"
         );
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    /// The spawn-failure path works everywhere, no `sh` needed.
+    #[test]
+    fn a_plugin_with_a_missing_program_fails_cleanly() {
+        let plugin = CommandSource {
+            id: "ghost".into(),
+            label: "Ghost".into(),
+            command: vec!["mdrv-oc-no-such-program".into()],
+            interval_secs: None,
+        };
+        let err = run_plugin(&plugin).unwrap_err();
+        assert!(
+            err.contains("mdrv-oc-no-such-program"),
+            "unexpected message: {err}"
+        );
     }
 
     #[test]

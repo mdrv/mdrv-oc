@@ -656,6 +656,8 @@ mod tests {
         assert_eq!(empty.settings_key("nvidia"), None);
     }
 
+    /// Drives a real `sh` — unix only; Windows runners have no `sh` on PATH.
+    #[cfg(unix)]
     #[test]
     fn a_command_credential_uses_the_first_stdout_line() {
         let found =
@@ -666,6 +668,11 @@ mod tests {
             run_secret_command(&["sh".into(), "-c".into(), "echo k2; exit 3".into()]),
             None
         );
+    }
+
+    /// The degenerate argv shapes work everywhere, no `sh` needed.
+    #[test]
+    fn a_command_credential_rejects_empty_and_missing_programs() {
         assert_eq!(run_secret_command(&[]), None);
         assert_eq!(
             run_secret_command(&["mdrv-oc-no-such-program".to_string()]),
