@@ -21,10 +21,10 @@ use crate::commands::{
     EditArgs, Output, PromptArgs, cmd_config_edit, cmd_config_get, cmd_config_path, cmd_config_set,
     cmd_config_unset, cmd_daemon, cmd_daemon_status, cmd_project_list, cmd_project_show,
     cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list, cmd_quota_check, cmd_quota_doctor,
-    cmd_quota_list, cmd_quota_spec_new, cmd_quota_status, cmd_quota_test, cmd_session_export,
-    cmd_session_import, cmd_session_inspect, cmd_session_list, cmd_session_list_server,
-    cmd_session_move, cmd_session_prompt, cmd_session_show, cmd_session_sync, cmd_tui,
-    cmd_tui_extract, first_line, open_db,
+    cmd_quota_history, cmd_quota_list, cmd_quota_spec_new, cmd_quota_status, cmd_quota_test,
+    cmd_quota_watch, cmd_session_export, cmd_session_import, cmd_session_inspect, cmd_session_list,
+    cmd_session_list_server, cmd_session_move, cmd_session_prompt, cmd_session_show,
+    cmd_session_sync, cmd_tui, cmd_tui_extract, first_line, open_db,
 };
 
 // ---------------------------------------------------------------------------
@@ -527,6 +527,45 @@ pub enum QuotaCommand {
         color: ColorChoice,
     },
 
+    /// Show the kept primary-window readings as a sparkline summary.
+    History {
+        /// Providers by id, alias or unique id prefix; default: all.
+        providers: Vec<String>,
+
+        /// Only include readings from the last this many hours (max kept: 24).
+        #[arg(long, value_name = "HOURS", default_value_t = 24)]
+        hours: u64,
+    },
+
+    /// Refresh due providers and redraw on a timer (Ctrl-C to stop).
+    ///
+    /// The display tick is independent of each provider's fetch interval,
+    /// so countdowns and burn rates move without hammering the APIs.
+    Watch {
+        /// Providers by id, alias or unique id prefix; default: all.
+        providers: Vec<String>,
+
+        /// Seconds between redraws.
+        #[arg(long, value_name = "SECS", default_value_t = 5)]
+        interval: u64,
+
+        /// Which template to render, by name: line, detail, warn or stop.
+        #[arg(long, value_name = "NAME", default_value = "line")]
+        format: String,
+
+        /// Render this template text instead ({label} {pct} {bar} …).
+        #[arg(long, value_name = "TEMPLATE", conflicts_with = "format")]
+        template: Option<String>,
+
+        /// When to colour the output: auto, always or never.
+        #[arg(long, value_name = "WHEN", default_value = "auto")]
+        color: ColorChoice,
+
+        /// Stop after this many frames (default: run until interrupted).
+        #[arg(long, value_name = "N")]
+        count: Option<u32>,
+    },
+
     /// List the quota sources in effect: built-ins, spec files, commands.
     List,
 
@@ -580,7 +619,12 @@ pub enum QuotaCommand {
 #[derive(Debug, clap::Args)]
 pub struct DoctorArgs {
     /// Provider id, alias, or spec file path.
-    pub source: String,
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    pub source: Option<String>,
+
+    /// Audit every configured source (specs and command plugins).
+    #[arg(long)]
+    pub all: bool,
 
     /// Audit this recorded response body instead of fetching.
     #[arg(long, value_name = "FILE")]
@@ -869,6 +913,28 @@ pub fn run(cli: Cli) -> Result<()> {
                 )?;
                 exit_with(code);
             }
+            QuotaCommand::History { providers, hours } => {
+                cmd_quota_history(&providers, hours, output)?;
+            }
+            QuotaCommand::Watch {
+                providers,
+                interval,
+                format,
+                template,
+                color,
+                count,
+            } => {
+                let code = cmd_quota_watch(
+                    &providers,
+                    interval,
+                    &format,
+                    template.as_deref(),
+                    colour_on(color),
+                    count,
+                    output,
+                )?;
+                exit_with(code);
+            }
             QuotaCommand::List => cmd_quota_list(output)?,
             QuotaCommand::Test {
                 spec,
@@ -890,7 +956,8 @@ pub fn run(cli: Cli) -> Result<()> {
                 cmd: SpecCommand::Doctor { args },
             } => {
                 let code = cmd_quota_doctor(
-                    &args.source,
+                    args.source.as_deref(),
+                    args.all,
                     args.fixture.as_deref(),
                     args.http_status,
                     output,

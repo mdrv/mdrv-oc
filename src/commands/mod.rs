@@ -23,8 +23,8 @@ pub(crate) use prompt::{
     cmd_prompt_list, cmd_session_list_server, cmd_session_prompt, first_line,
 };
 pub(crate) use quota::{
-    cmd_quota_check, cmd_quota_doctor, cmd_quota_list, cmd_quota_spec_new, cmd_quota_status,
-    cmd_quota_test,
+    cmd_quota_check, cmd_quota_doctor, cmd_quota_history, cmd_quota_list, cmd_quota_spec_new,
+    cmd_quota_status, cmd_quota_test, cmd_quota_watch,
 };
 pub(crate) use session::{
     cmd_session_export, cmd_session_import, cmd_session_inspect, cmd_session_list,

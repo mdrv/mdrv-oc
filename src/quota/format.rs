@@ -17,7 +17,7 @@
 // terminal?), never by a template.
 // ===========================================================================
 
-use super::snapshot::{Level, QuotaSnapshot};
+use super::snapshot::{Level, QuotaSnapshot, Sample};
 
 pub const DEFAULT_LINE: &str = "{label} {mark}{pct}{reset_in}{stale}{error}";
 
@@ -325,6 +325,41 @@ pub fn fmt_when(ms: i64, now: i64) -> String {
     }
 }
 
+/// Local wall-clock `HH:MM:SS` of an epoch-millisecond stamp.
+pub fn fmt_clock_secs(ms: i64) -> String {
+    match jiff::Timestamp::from_millisecond(ms) {
+        Ok(ts) => ts
+            .to_zoned_datetime(jiff::ZonedDateTime::now().time_zone().clone())
+            .strftime("%H:%M:%S")
+            .to_string(),
+        Err(_) => "??:??:??".to_owned(),
+    }
+}
+
+/// A compact sparkline of reading percentages, 0–100 fixed scale, at most
+/// `width` columns. More samples than columns are bucketed by peak so a
+/// spike is never averaged away.
+pub fn sparkline(samples: &[Sample], width: usize) -> String {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if samples.is_empty() || width == 0 {
+        return String::new();
+    }
+    let n = samples.len();
+    let cols = width.min(n);
+    let mut out = String::new();
+    for col in 0..cols {
+        let start = col * n / cols;
+        let end = (((col + 1) * n / cols).max(start + 1)).min(n);
+        let peak = samples[start..end]
+            .iter()
+            .map(|s| s.pct)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let level = ((peak.clamp(0.0, 100.0) / 100.0) * 7.0).round() as usize;
+        out.push(LEVELS[level.min(7)]);
+    }
+    out
+}
+
 /// Local wall-clock `HH:MM` of an epoch-millisecond stamp.
 pub fn fmt_clock(ms: i64) -> String {
     match jiff::Timestamp::from_millisecond(ms) {
@@ -473,6 +508,17 @@ mod tests {
         let far = fmt_when(now + 7 * 86_400_000, now);
         assert_eq!(far.len(), 10, "{far}");
         assert!(far.starts_with("20"), "{far}");
+        // sparkline: fixed 0–100 scale, peak per bucket, capped width
+        let sample = |pct| Sample {
+            at_ms: 0,
+            pct,
+            resets_at_ms: None,
+        };
+        assert_eq!(sparkline(&[], 10), "");
+        assert_eq!(sparkline(&[sample(0.0)], 10), "▁");
+        assert_eq!(sparkline(&[sample(100.0)], 10), "█");
+        assert_eq!(sparkline(&[sample(0.0), sample(100.0)], 10), "▁█");
+        assert_eq!(sparkline(&[sample(0.0), sample(50.0), sample(0.0)], 1), "▅");
         assert_eq!(bar(0.0), "░░░░░░░░░░");
         assert_eq!(bar(97.0), "█████████░");
         assert_eq!(bar(150.0), "██████████");

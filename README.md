@@ -259,6 +259,10 @@ mdrv-oc quota check                # ask every provider now, store the readings
 mdrv-oc quota check zai zaleris    # providers by id, alias or unique prefix
 mdrv-oc quota status               # cached readings; refresh only what is stale
 mdrv-oc quota status --offline     # cached readings, no network at all
+mdrv-oc quota history              # 24 h sparkline of the kept primary readings
+mdrv-oc quota history zai --hours 6
+mdrv-oc quota watch                # live redraw loop (Ctrl-C to stop)
+mdrv-oc quota watch --interval 2 --format detail
 mdrv-oc quota list                 # sources in effect + where keys come from
 mdrv-oc quota check --format detail        # per-window table with bars
 mdrv-oc quota check --template '{label} {pct}'   # any template ({bar} {reset_in} …)
@@ -270,6 +274,7 @@ mdrv-oc quota test --spec ./myprovider.toml --fixture response.json
 mdrv-oc quota spec new myprovider --url https://api.example.com/v1/quota
 mdrv-oc quota spec doctor myprovider --fixture response.json
 mdrv-oc quota doctor myprovider                  # the same audit, live
+mdrv-oc quota doctor --all                       # every configured source at once
 ```
 
 The exit code follows the worst level — `0` ok, `3` warn, `4` stop, `5`
@@ -346,7 +351,10 @@ mdrv-oc config set quota.providers.zaleris.stop_pct 97
 ### Burn rate and time left
 
 Every good reading of a provider's primary window is kept for 24 hours
-(`<state>/mdrv-oc/quota.json`). Two readings at least five minutes apart
+(`<state>/mdrv-oc/quota.json`) and summarised by `quota history` as a
+sparkline; `quota watch` redraws the readings (and their countdowns) on a
+timer while only fetching each provider when its interval is due. Two
+readings at least five minutes apart
 give a burn rate (used-percent per hour, over the last 30 minutes of the
 current window cycle) and from it the time until the window is full:
 `burn_pct_per_hour` and `eta_ms` in `quota status --json`, `{rate}`, `{eta}`
@@ -409,6 +417,10 @@ label = "Kiro"
   header the key goes into, which JSON paths hold the numbers, exhausted
   rules, and windows; computed percentages use a small expression language
   (`used_pct = { expr = "100 * (1 - total / (plan + exchanged))", vars = { … } }`).
+  A window can also declare `remaining = "path"`: when `used` is omitted it
+  is derived as `limit - remaining` (and when `limit` is omitted,
+  `used + remaining`), so credit plans can show `used / limit` from an
+  "included / remaining" response without another expression.
 - Paths: config `$MDRV_OC_CONFIG` > `$XDG_CONFIG_HOME/mdrv-oc/config.toml`
   (`~/.config/…`); specs `<config dir>/quota.d/*.toml`; store
   `$XDG_STATE_HOME/mdrv-oc/quota.json` (`$MDRV_OC_STATE_DIR` overrides).

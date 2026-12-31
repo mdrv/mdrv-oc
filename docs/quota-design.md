@@ -565,17 +565,21 @@ reading.)
 ```
 mdrv-oc quota check   [PROVIDER…] [--format NAME] [--template T] [--color auto|always|never]
 mdrv-oc quota status  [PROVIDER…] [--offline] [--max-age SECS] [--format …]
+mdrv-oc quota history [PROVIDER…] [--hours H]
+mdrv-oc quota watch   [PROVIDER…] [--interval SECS] [--format …] [--count N]
 mdrv-oc quota list
 mdrv-oc quota test    --spec FILE [--fixture RESPONSE.json] [--http-status N]
 mdrv-oc quota spec new ID --url URL [--label TEXT] [--force]   (added later)
-mdrv-oc quota doctor  [SOURCE] [--fixture RESPONSE.json] [--http-status N]  (alias: quota spec doctor)
+mdrv-oc quota doctor  [SOURCE | --all] [--fixture RESPONSE.json] [--http-status N]  (alias: quota spec doctor)
 mdrv-oc config path | get KEY | set KEY VALUE | unset KEY
 ```
 
 Shipped exactly like this in Phase 1. Exit code of `check`/`status`/`test`
 follows the worst level: 0 ok, 3 warn, 4 stop, 5 unknown. `--json`/`--pretty`
-print the snapshot contract. Dropped for now: `quota watch` (the guard in
-the daemon supersedes it); `--refresh` folded into `status`'s staleness rule.
+print the snapshot contract. `quota history` reads the kept 24 h samples,
+`quota watch` redraws on a timer while fetching only sources whose interval
+is due, and `quota doctor --all` audits every configured source. `--refresh`
+folded into `status`'s staleness rule.
 `check`/`status` take PROVIDERs by id, alias or unique prefix; completion via
 `__complete providers`, editable keys via `__complete configkeys`.
 

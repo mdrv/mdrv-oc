@@ -140,6 +140,10 @@ pub struct Window {
     pub used: Option<String>,
     #[serde(default)]
     pub limit: Option<String>,
+    /// A "remaining" amount; when `used` is omitted it is derived as
+    /// `limit - remaining` (and when `limit` is omitted, `used + remaining`).
+    #[serde(default)]
+    pub remaining: Option<String>,
     #[serde(default)]
     pub unit: Option<String>,
     /// Display factor applied to `used` and `limit` (0.000001 turns
@@ -526,6 +530,21 @@ impl Spec {
                     &format!("window {}: used_pct path must not be empty", window.name),
                 ));
             }
+            if window.remaining.as_deref() == Some("") {
+                return Err(invalid(
+                    name,
+                    &format!("window {}: remaining path must not be empty", window.name),
+                ));
+            }
+            if window.remaining.is_some() && window.limit.is_none() && window.used.is_none() {
+                return Err(invalid(
+                    name,
+                    &format!(
+                        "window {}: remaining needs limit (used = limit - remaining) or used",
+                        window.name
+                    ),
+                ));
+            }
         }
         for rule in &self.exhausted {
             let by_path = rule.path.is_some() && rule.equals.is_some();
@@ -680,6 +699,21 @@ impl Spec {
                 .and_then(path::number)
                 .ok_or_else(|| format!("{what} `{p}` is not a number"))
         };
+        let raw = |p: &Option<String>| {
+            p.as_deref()
+                .and_then(|p| path::get(base, p))
+                .and_then(path::number)
+        };
+        let mut raw_used = raw(&window.used);
+        let mut raw_limit = raw(&window.limit);
+        let raw_remaining = raw(&window.remaining);
+        // `remaining` derives the missing side of the pair: the common
+        // "included / remaining" shape becomes used = limit - remaining.
+        match (raw_used, raw_limit, raw_remaining) {
+            (None, Some(limit), Some(remaining)) => raw_used = Some((limit - remaining).max(0.0)),
+            (Some(used), None, Some(remaining)) => raw_limit = Some(used + remaining),
+            _ => {}
+        }
         let used_pct = match &window.used_pct {
             UsedPct::Path(p) => number_at("used_pct", p)?,
             UsedPct::Expr(expr) => {
@@ -691,13 +725,10 @@ impl Spec {
                     };
                     vars.insert(name.clone(), n);
                 }
-                // `used` and `limit` name the window's own fields.
-                for (name, p) in [("used", &window.used), ("limit", &window.limit)] {
-                    if let Some(n) = p
-                        .as_deref()
-                        .and_then(|p| path::get(base, p))
-                        .and_then(path::number)
-                    {
+                // `used` and `limit` name the window's own fields (or the
+                // derived used).
+                for (name, n) in [("used", raw_used), ("limit", raw_limit)] {
+                    if let Some(n) = n {
                         vars.entry(name.to_owned()).or_insert(n);
                     }
                 }
@@ -708,12 +739,7 @@ impl Spec {
             }
         };
         let scale = window.scale.unwrap_or(1.0);
-        let amount = |p: &Option<String>| {
-            p.as_deref()
-                .and_then(|p| path::get(base, p))
-                .and_then(path::number)
-                .map(|n| n * scale)
-        };
+        let amount = |n: Option<f64>| n.map(|n| n * scale);
         let resets_at_ms = match &window.resets_at {
             Some(resets) => self.reset_ms(base, resets)?,
             None => None,
@@ -721,8 +747,8 @@ impl Spec {
         Ok(Some(WindowStat {
             name: window.name.clone(),
             used_pct,
-            used: amount(&window.used),
-            limit: amount(&window.limit),
+            used: amount(raw_used),
+            limit: amount(raw_limit),
             unit: window.unit.clone(),
             resets_at_ms,
             primary: window.primary,
@@ -928,7 +954,11 @@ impl Spec {
                 }
             }
         }
-        for (part, spec_path) in [("used", &window.used), ("limit", &window.limit)] {
+        for (part, spec_path) in [
+            ("used", &window.used),
+            ("limit", &window.limit),
+            ("remaining", &window.remaining),
+        ] {
             if let Some(p) = spec_path {
                 let found = path::get(body, p);
                 rows.push(number_row(
@@ -938,6 +968,34 @@ impl Spec {
                     found.and_then(path::number).map(|n| n * scale),
                 ));
             }
+        }
+        if window.used.is_none() && window.remaining.is_some() {
+            let number = |p: &Option<String>| {
+                p.as_deref()
+                    .and_then(|p| path::get(body, p))
+                    .and_then(path::number)
+            };
+            let (ok, note) = match (number(&window.limit), number(&window.remaining)) {
+                (Some(limit), Some(remaining)) => {
+                    let used = (limit - remaining).max(0.0);
+                    (
+                        true,
+                        format!(
+                            "derived limit - remaining = {} (× {} = {})",
+                            used,
+                            scale,
+                            used * scale
+                        ),
+                    )
+                }
+                _ => (false, "cannot derive used from limit and remaining".into()),
+            };
+            rows.push(AuditRow {
+                what: what("used (derived)"),
+                path: String::new(),
+                ok,
+                note,
+            });
         }
         if let Some(resets) = &window.resets_at {
             let found = path::get(body, &resets.path);
@@ -1088,6 +1146,7 @@ name = "5h"
 used_pct = "usage.percent_used"
 # used = "usage.used"
 # limit = "usage.limit"
+# remaining = "usage.remaining"   # used = limit - remaining when used is omitted
 # unit = "credits"
 # scale = 0.000001
 # resets_at = "usage.resets_at"
@@ -1308,6 +1367,9 @@ mod tests {
         let w = &parsed.windows[0];
         assert_eq!((w.used, w.limit), (Some(0.0), Some(4.0)));
         assert_eq!(&parsed.windows[1].limit, &Some(10.0));
+        // Monthly: $40 included, $40 remaining -> used derived as $0.
+        let monthly = &parsed.windows[2];
+        assert_eq!((monthly.used, monthly.limit), (Some(0.0), Some(40.0)));
         // 2026-12-31T14:45:57Z and 2027-01-07T09:45:57Z; the monthly
         // window carries no reset — the API's period_end is the annual
         // term end, not the monthly one.
@@ -1346,6 +1408,44 @@ mod tests {
             .interpret(429, "{\"error\":\"slow down\"}")
             .unwrap_err();
         assert!(!failed.exhausted, "{failed:?}");
+    }
+
+    #[test]
+    fn remaining_derives_the_missing_amount() {
+        let base = "id = \"x\"\nlabel = \"X\"\n[request]\nurl = \"https://x\"\n[[windows]]\nname = \"m\"\nused_pct = \"p\"\n";
+        let spec = Spec::parse(
+            &format!(
+                "{base}limit = \"inc\"\nremaining = \"rem\"\nscale = 0.000001\nunit = \"credits\"\n"
+            ),
+            "ok",
+        )
+        .unwrap();
+        let body = json!({"p": 25.0, "inc": 40_000_000, "rem": 30_000_000});
+        let parsed = spec.interpret(200, &body.to_string()).unwrap();
+        let w = &parsed.windows[0];
+        assert_eq!((w.used, w.limit), (Some(10.0), Some(40.0)));
+        let rows = spec.audit(&body, 200);
+        let derived = rows
+            .iter()
+            .find(|r| r.what == "window m: used (derived)")
+            .unwrap();
+        assert!(derived.ok, "{derived:?}");
+        assert!(derived.note.contains("10000000"), "{}", derived.note);
+
+        // The other side derives too: used + remaining = limit.
+        let spec =
+            Spec::parse(&format!("{base}used = \"u\"\nremaining = \"rem\"\n"), "ok").unwrap();
+        let body = json!({"p": 10.0, "u": 4.0, "rem": 6.0});
+        let w = &spec.interpret(200, &body.to_string()).unwrap().windows[0];
+        assert_eq!((w.used, w.limit), (Some(4.0), Some(10.0)));
+
+        let bad = format!("{base}remaining = \"rem\"\n");
+        assert!(
+            Spec::parse(&bad, "bad")
+                .unwrap_err()
+                .to_string()
+                .contains("remaining needs limit")
+        );
     }
 
     #[test]

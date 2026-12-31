@@ -72,3 +72,7 @@ resets_at = { path = "resets_7d_at", unit = "iso8601" }
 [[windows]]
 name = "monthly"
 used_pct = "plan_used_pct"
+limit = "credits_included_micros"
+remaining = "credits_remaining_micros"
+scale = 0.000001
+unit = "credits"

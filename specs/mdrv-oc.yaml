@@ -170,6 +170,26 @@ commands:
             - ["$(mdrv-oc __complete providers)"]
           flag:
             color: ["auto", "always", "never"]
+      - name: history
+        description: Show the kept primary-window readings as a sparkline summary
+        flags:
+          --hours=: Only include readings from the last this many hours (default 24)
+        completion:
+          positional:
+            - ["$(mdrv-oc __complete providers)"]
+      - name: watch
+        description: Refresh due providers and redraw on a timer (Ctrl-C to stop)
+        flags:
+          --interval=: Seconds between redraws (default 5)
+          --format=: Output template by name (line, detail, warn, stop)
+          --template=: Render this template instead ({label} {pct} {bar} …)
+          --color=: When to colour the output (auto, always, never)
+          --count=: Stop after this many frames
+        completion:
+          positional:
+            - ["$(mdrv-oc __complete providers)"]
+          flag:
+            color: ["auto", "always", "never"]
       - name: list
         description: List the quota sources in effect (built-ins, spec files, commands)
       - name: test
@@ -186,6 +206,8 @@ commands:
             color: ["auto", "always", "never"]
   - name: doctor
     description: Audit a spec against a live fetch or a recorded response, path by path
+    flags:
+      --all: Audit every configured source (specs and command plugins)
     completion:
       positional: ["$(mdrv-oc __complete providers)"]
       flag:
