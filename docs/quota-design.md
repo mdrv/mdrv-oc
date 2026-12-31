@@ -20,13 +20,14 @@ Keys never appear here or in the repository.
 
 ## 2. Decisions (2026-12-30)
 
-| Topic                       | Decision                                                                                                                                      |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Config + spec format        | **TOML**, edited through `toml_edit` so hand edits, `mdrv-oc config set`, the Nushell console and a GUI keep each other's comments and layout |
-| Guard thresholds            | warn at **97 %**, interrupt **immediately at 99 %**                                                                                           |
-| Command plugins             | run directly with **`bun` ≥ 1.5** from PATH — no `bun compile`                                                                                |
-| `herdr-oc-quota`, `mdrv-oq` | no longer used, to be archived — nothing migrates from them                                                                                   |
-| Dependencies                | updated 2026-12-30 (`63c8c51`); `ureq` kept on `ring`                                                                                         |
+| Topic                       | Decision                                                                                                                                               |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Config + spec format        | **TOML**, edited through `toml_edit` so hand edits, `mdrv-oc config set`, the Nushell console and a GUI keep each other's comments and layout          |
+| Guard thresholds            | warn at **97 %**, interrupt **immediately at 99 %**                                                                                                    |
+| Command plugins             | run directly with **`bun` ≥ 1.5** from PATH — no `bun compile`                                                                                         |
+| `herdr-oc-quota`, `mdrv-oq` | no longer used, to be archived — nothing migrates from them                                                                                            |
+| `oc-quota`                  | phased out / archived — `mdrv-oc` is the quota checker for every provider; nothing migrates from it and OpenCode's own limits endpoint is not a source |
+| Dependencies                | updated 2026-12-30 (`63c8c51`); `ureq` kept on `ring`                                                                                                  |
 
 Defaults I picked where no decision was asked for — changeable in config:
 `subagents = "warn"`, `hold_scheduled = true`, guard **opt-in**
@@ -188,19 +189,14 @@ comes from `/api/user/overview`, which only accepts a browser session
 key). So the `monthly` window carries the share and no claimed reset.
 `model_windows` is an estimate of per-model 5h counts (empty until traffic).
 
-### Already written in `oc-quota`, portable as specs / plugins
+### `oc-quota` is phased out
 
-| Provider       | Request                                                                                                           | Declarative spec?   |
-| -------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------- |
-| GitHub Copilot | `GET api.github.com/copilot_internal/user`, `Authorization: token <key>` → `quota_snapshots.premium_interactions` | yes                 |
-| Kimi           | `GET api.kimi.com/coding/v1/usages`, Bearer → `usage` + `limits[]` (weekly + minute window)                       | yes (two windows)   |
-| Neuralwatt     | `GET api.neuralwatt.com/v1/quota`, Bearer → `balance`, `subscription`                                             | yes                 |
-| OpenCode Go    | local `GET /api/experimental/usage/limits` → `data.go.{rolling,weekly,monthly}.{percent,limited,resetsAt}`        | yes                 |
-| Kiro           | refresh-token `POST`, then a signed `GET`; credentials from AWS SSO cache / kiro-cli SQLite                       | no — command plugin |
-| Ollama Cloud   | Firefox `cookies.sqlite` copy + HTML regex                                                                        | no — command plugin |
-
-`GET /api/experimental/usage/limits` returned `data: null` here (no OpenCode
-Go login); schema verified from the OpenAPI document.
+`oc-quota` is being archived and nothing migrates from it. `mdrv-oc` is the
+single quota checker; providers are added only when actually used, either as
+a declarative spec (`quota.d/`) or a command plugin. OpenCode's own
+`GET /api/experimental/usage/limits` (which returned `data: null` here) is
+not a quota source — the user may move to Pi, and the guard only uses the
+OpenCode server to steer sessions, not to learn limits.
 
 ## 5. OpenCode v2.6.7 building blocks for the guard
 
@@ -654,20 +650,19 @@ back on in the unified build.
 
 ## 7. Where Bun 1.5 and TypeScript 7.1 fit
 
-- Command plugins are plain TypeScript run by `bun` — no compile step, same
-  as `oc-quota` today. `bun check` (no `typescript` package needed), `bun
-  lint`, `bun fmt` and `bun test` replace `tsc`, `dprint` and the current
-  absence of tests.
+- Command plugins are plain TypeScript run by `bun` — no compile step.
+  `bun check` (no `typescript` package needed), `bun lint`, `bun fmt` and
+  `bun test` cover them.
 - The engine itself stays in Rust: the binary, MSRV and zero-runtime rules
   of `mdrv-oc` are not worth a JS dependency.
 
 ## 8. What happens to the repos
 
-| Repo             | Fate                                                                                                                                                                                      |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `herdr-oc-quota` | Archived — Herdr moved on, the plugin is no longer used.                                                                                                                                  |
-| `mdrv-oq`        | Archived.                                                                                                                                                                                 |
-| `oc-quota`       | To confirm: the toast stays an OpenCode plugin but reads `mdrv-oc quota status --json`; zai/copilot/kimi/neuralwatt become specs, kiro/ollama become Bun command plugins with real tests. |
+| Repo             | Fate                                                                                          |
+| ---------------- | --------------------------------------------------------------------------------------------- |
+| `herdr-oc-quota` | Archived — Herdr moved on, the plugin is no longer used.                                      |
+| `mdrv-oq`        | Archived.                                                                                     |
+| `oc-quota`       | Archived — `mdrv-oc` replaces it entirely; no toast plugin and no migration of its providers. |
 
 ## 9. Delivery plan
 
@@ -678,8 +673,8 @@ back on in the unified build.
    Unit tests per spec with recorded bodies and parser edge cases (missing
    window, error envelope, `where` fallback, division by zero). Deviations
    from this document: thresholds under `[quota]`/`[quota.providers.<id>]`,
-   plugins under `[quota.commands.<id>]`, no `quota watch`. Not yet:
-   copilot/kimi/neuralwatt ports from `oc-quota` (Phase 3 plugin material).
+   plugins under `[quota.commands.<id>]`, no `quota watch`. No ports from
+   `oc-quota` (phased out).
 2. **Guard** _(done 2026-12-30)_ — daemon integration (Phase 0 of
    `tick_once`, before the job claim), session mapping via the server's
    canonical ids, steered warn at `warn_pct`, steer + interrupt at
@@ -690,8 +685,9 @@ back on in the unified build.
    end-to-end hold verified (see 6.7). Deviations: no queued stop text
    (one steered stop message instead), no `notify_command`, no `quota
    watch`.
-3. **Plugins + polish** — command runner + contract docs, kiro/ollama
-   plugins, `console.nu` footer, completion spec, README, version bump.
+3. **Plugins + polish** — command runner + contract docs, `console.nu`
+   footer, completion spec, README, version bump. New providers are added
+   on demand as specs or command plugins; no `oc-quota` ports.
    Optional afterwards: burn-rate / ETA windows from Zaleris `/v1/usage`
    ("quota gone in N minutes" at the current pace) as a second, earlier
    warning.

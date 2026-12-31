@@ -2,8 +2,8 @@
 // quota/snapshot.rs — the contract every quota consumer reads.
 //
 // `QuotaSnapshot` is what `mdrv-oc quota status --json` prints (a `Store` of
-// them), what a command plugin prints, and what a Herdr segment, the oc-quota
-// toast or any other tool may rely on. `schema` starts at 1; fields are only
+// them), what a command plugin prints, and what the Nushell console or any
+// other tool may rely on. `schema` starts at 1; fields are only
 // ever added, never renamed or removed.
 //
 // The store is one JSON file beside the schedule queue, written atomically
