@@ -1140,6 +1140,8 @@ mod tests {
     const ZAI_LITE: &str = include_str!("fixtures/zai-coding-plan.lite.json");
     const ZALERIS_BALANCE: &str = include_str!("fixtures/zaleris.balance.json");
     const OPENKODO_USAGE: &str = include_str!("fixtures/openkodo.usage.json");
+    /// The live answer for a fresh Lite Annual plan, 2026-12-31.
+    const OPENKODO_LITE: &str = include_str!("fixtures/openkodo.lite.json");
 
     fn builtin(id: &str) -> Spec {
         load_builtins()
@@ -1295,6 +1297,30 @@ mod tests {
     }
 
     #[test]
+    fn openkodo_lite_plan_reads_like_the_live_answer() {
+        let spec = builtin("openkodo");
+        let parsed = spec.interpret(200, OPENKODO_LITE).unwrap();
+        assert_eq!(parsed.plan.as_deref(), Some("Lite"));
+        assert!(!parsed.exhausted);
+        let names: Vec<&str> = parsed.windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["5h", "7d", "monthly"]);
+        // $4 per 5 hours, $10 per week, from the micro-credit fields
+        let w = &parsed.windows[0];
+        assert_eq!((w.used, w.limit), (Some(0.0), Some(4.0)));
+        assert_eq!(&parsed.windows[1].limit, &Some(10.0));
+        // 2026-12-31T14:45:57Z and 2027-01-07T09:45:57Z; the monthly
+        // window carries no reset — the API's period_end is the annual
+        // term end, not the monthly one.
+        let resets: Vec<i64> = parsed
+            .windows
+            .iter()
+            .filter_map(|w| w.resets_at_ms)
+            .collect();
+        assert_eq!(resets, [1_798_728_357_000, 1_799_315_157_000]);
+        assert_eq!(&parsed.windows[2].resets_at_ms, &None);
+    }
+
+    #[test]
     fn openkodo_reads_three_iso_windows() {
         let spec = builtin("openkodo");
         let parsed = spec.interpret(200, OPENKODO_USAGE).unwrap();
@@ -1309,7 +1335,7 @@ mod tests {
             [
                 ("5h", 94.4, Some(1_796_055_104_000), true), // 2026-11-30T16:11:44Z
                 ("7d", 38.6, Some(1_796_637_742_000), false), // 2026-12-07T10:02:22Z
-                ("plan", 19.3, Some(1_798_624_942_000), false), // 2026-12-30T10:02:22Z
+                ("monthly", 19.3, None, false),
             ]
         );
         let failed = spec

@@ -198,7 +198,7 @@ fn expand(name: &str, s: &QuotaSnapshot, now: i64, colour: bool) -> String {
         "unit" => primary.and_then(|w| w.unit.clone()).unwrap_or_default(),
         "reset" => primary
             .and_then(|w| w.resets_at_ms)
-            .map(fmt_clock)
+            .map(|ms| fmt_when(ms, now))
             .unwrap_or_default(),
         "reset_in" => primary
             .and_then(|w| w.resets_at_ms)
@@ -308,6 +308,23 @@ pub fn fmt_until(target_ms: i64, now: i64) -> String {
     }
 }
 
+/// `HH:MM` when the moment is within a day, `YYYY-MM-DD` when it is
+/// further off: a clock is noise next to "in 364d23h" (OpenKodo's yearly
+/// plan window showed it).
+pub fn fmt_when(ms: i64, now: i64) -> String {
+    if (ms - now).abs() > 48 * 3_600_000 {
+        match jiff::Timestamp::from_millisecond(ms) {
+            Ok(ts) => ts
+                .to_zoned_datetime(jiff::ZonedDateTime::now().time_zone().clone())
+                .strftime("%Y-%m-%d")
+                .to_string(),
+            Err(_) => "????-??-??".to_owned(),
+        }
+    } else {
+        fmt_clock(ms)
+    }
+}
+
 /// Local wall-clock `HH:MM` of an epoch-millisecond stamp.
 pub fn fmt_clock(ms: i64) -> String {
     match jiff::Timestamp::from_millisecond(ms) {
@@ -359,7 +376,11 @@ fn render_windows(s: &QuotaSnapshot, now: i64, colour: bool) -> String {
             ));
         }
         if let Some(ms) = w.resets_at_ms {
-            parts.push(format!("resets {} ({})", fmt_clock(ms), fmt_until(ms, now)));
+            parts.push(format!(
+                "resets {} ({})",
+                fmt_when(ms, now),
+                fmt_until(ms, now)
+            ));
         }
         out.push_str(&parts.join(" · "));
         out.push('\n');
@@ -446,6 +467,12 @@ mod tests {
         assert_eq!(fmt_amount(1500.0), "1500");
         assert_eq!(fmt_amount(1.5), "1.5");
         assert_eq!(fmt_amount(6.789_911_999_999_999), "6.7899");
+        // a clock nearby, a date far away
+        let now = 1_798_675_200_000;
+        assert!(fmt_when(now + 3_600_000, now).contains(':'));
+        let far = fmt_when(now + 7 * 86_400_000, now);
+        assert_eq!(far.len(), 10, "{far}");
+        assert!(far.starts_with("20"), "{far}");
         assert_eq!(bar(0.0), "░░░░░░░░░░");
         assert_eq!(bar(97.0), "█████████░");
         assert_eq!(bar(150.0), "██████████");

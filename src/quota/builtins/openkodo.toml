@@ -3,12 +3,15 @@
 #   GET https://api.openkodo.ai/api/plugin/usage
 #   Authorization: Bearer ok_live_...
 #
-# Three shares of 0–100 (`*_used_pct`), each with its own reset. The
-# `*_micros` fields are plan credits in micro-units (1,000,000 = $1 of plan
-# allowance); `scale` turns them into whole credits for display. The server
-# caches the answer for 10 s and allows 60 requests/min, then answers 429
-# with `Retry-After` — `interval_secs` stays well below that. 402 means the
-# credit balance is exhausted. Unknown fields may appear: ignore them.
+# Three shares of 0–100 (`*_used_pct`): the 5-hour and 7-day windows, and
+# the monthly plan allowance. The `*_micros` fields are plan credits in
+# micro-units (1,000,000 = $1 of plan allowance); `scale` turns them into
+# whole credits for display. The server caches the answer for 10 s and
+# allows 60 requests/min, then answers 429 with `Retry-After` —
+# `interval_secs` stays well below that. 402 means the credit balance is
+# exhausted. Unknown fields may appear: ignore them.
+# Verified live on a Lite Annual plan (2026-12-31); the same endpoint and
+# fields are what the official `ok` CLI reads.
 # https://openkodo.ai/docs/api#subscription-usage-for-quota-plugins
 #
 # TOML rule: every plain key comes before the first [table] header.
@@ -60,9 +63,12 @@ scale = 0.000001
 unit = "credits"
 resets_at = { path = "resets_7d_at", unit = "iso8601" }
 
-# A plan's share is not a dollar balance when several models are used; see
-# the docs. Shown for orientation only.
+# The plan share is the MONTHLY allowance (the dashboard's "$0 / $40
+# Monthly"). The docs call period_end its reset, but a live Lite Annual
+# plan returns the term end there (2027-12-31) while the dashboard says
+# the monthly block resets a month after plan start — the real monthly
+# reset comes from /api/user/overview, which takes a browser session,
+# not an API key. So: the share, no claimed reset.
 [[windows]]
-name = "plan"
+name = "monthly"
 used_pct = "plan_used_pct"
-resets_at = { path = "period_end", unit = "iso8601" }

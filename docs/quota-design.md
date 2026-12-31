@@ -153,7 +153,7 @@ account (plan `lite`):
   credential store** (`GET /api/credential` lists only zai + nvidia) — see
   §5.4.
 
-### OpenKodo (`openkodo`) — <https://openkodo.ai/docs/api> (docs only)
+### OpenKodo (`openkodo`) — <https://openkodo.ai/docs/api>
 
 `GET https://api.openkodo.ai/api/plugin/usage`, `Authorization: Bearer ok_live_…`
 ("Subscription usage (for quota plugins)"):
@@ -174,9 +174,19 @@ account (plan `lite`):
 
 All `*_used_pct` are 0–100 used. Cached 10 s server-side; **60 requests/min**,
 above that `429` + `Retry-After`. Unknown fields must be ignored. `402` =
-credit exhausted. No credential or provider entry on this machine yet, so
-the key comes from `OPENKODO_API_KEY` until it exists. The spec is written
-from the documentation and needs one live response to confirm.
+credit exhausted. **Verified live on a Lite Annual plan (2026-12-31)**, and
+cross-checked against the official `ok` CLI (`/tmp/openkodo-cli`), which
+calls the same endpoint and reads the same fields. The three dashboard
+meters map as: 5-hour → `window_5h_used_pct` (resets `resets_5h_at`),
+Weekly → `window_7d_used_pct` (resets `resets_7d_at`), Monthly →
+`plan_used_pct` (also `credits_included_micros - credits_remaining_micros`
+over `credits_included_micros`). **The monthly reset is not exposed to API
+keys**: `period_end` is the term end on an Annual plan (2027-12-31), not
+the next monthly reset the dashboard shows; the dashboard's real reset
+comes from `/api/user/overview`, which only accepts a browser session
+(`/api/user/usage?days=30` and `/api/user/overview` return 401 with the API
+key). So the `monthly` window carries the share and no claimed reset.
+`model_windows` is an estimate of per-model 5h counts (empty until traffic).
 
 ### Already written in `oc-quota`, portable as specs / plugins
 
@@ -382,9 +392,8 @@ name = "7d"
 used_pct = "window_7d_used_pct"
 resets_at = { path = "resets_7d_at", unit = "iso8601" }
 [[windows]]
-name = "plan"
+name = "monthly"
 used_pct = "plan_used_pct"
-resets_at = { path = "period_end", unit = "iso8601" }
 [[exhausted]]
 http_status = 402
 ```
@@ -665,7 +674,7 @@ back on in the unified build.
 1. **Config + core + CLI** _(done 2026-12-30)_ — `config.toml` (`toml_edit`),
    model, spec engine, credentials, store, templates, `config` and
    `quota check/status/list/test`, built-ins zai + zaleris (both with the
-   live responses above as fixtures) and openkodo (documented shape).
+   live responses above as fixtures) and openkodo (live Lite response).
    Unit tests per spec with recorded bodies and parser edge cases (missing
    window, error envelope, `where` fallback, division by zero). Deviations
    from this document: thresholds under `[quota]`/`[quota.providers.<id>]`,
