@@ -226,6 +226,17 @@ commands:
         completion:
           positional:
             - ["$(mdrv-oc __complete providers)"]
+      - name: switch
+        description: Move a session to an allowlisted model (default the current pick, draining the failure inbox first); idempotent
+        flags:
+          --to=: Target model "PROVIDER/MODEL" (omitted = the arbiter's pick)
+          --session=: Session id or unique prefix (omitted = the active session in this directory)
+          --reason=: Why, recorded in the log
+      - name: plugin
+        description: Install the bundled OpenCode plugin that feeds the failure inbox and fails sessions over automatically
+        flags:
+          --dir=: Install into this directory instead of ~/.config/opencode/plugins
+          --force: Overwrite an existing plugin file
       - name: reset
         description: Forget what the arbiter remembers (all sessions by default)
         flags:

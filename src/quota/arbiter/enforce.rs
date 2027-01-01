@@ -42,7 +42,7 @@ use crate::quota::format::{self, DEFAULT_SWITCH};
 use crate::quota::snapshot::{QuotaSnapshot, state_dir};
 use crate::quota::source;
 use crate::schedule::now_ms;
-use crate::server::{self, Endpoint};
+use crate::server::{self, Endpoint, ServerSession};
 
 const SCHEMA: u32 = 2;
 /// How long a failed switch or patch is left alone before it is tried
@@ -342,6 +342,243 @@ pub fn reset_at(
 }
 
 // ---------------------------------------------------------------------------
+// arbiter switch: one session, moved by hand or onto the current pick
+// ---------------------------------------------------------------------------
+
+/// What `arbiter switch` did.
+#[derive(Debug, PartialEq)]
+pub struct SwitchReport {
+    pub session: String,
+    pub from: String,
+    pub to: String,
+    /// `false` when the session already ran the target.
+    pub moved: bool,
+    pub detail: String,
+}
+
+/// Move one session to another allowlisted model — explicitly (`--to`),
+/// or to whatever the policy currently picks (no `--to`). This is the entry
+/// the OpenCode plugin and agents use, and it is idempotent: a session
+/// already on the target is left alone. Without `--session` the active
+/// session of the caller's working directory is inferred.
+pub fn switch_to(
+    cfg: &Config,
+    to: Option<&str>,
+    session: Option<&str>,
+    reason: Option<&str>,
+) -> Result<SwitchReport> {
+    let ep = server::resolve_endpoint(None)?;
+    // Only the auto pick needs the providers' readings; an explicit target
+    // moves without asking them anything.
+    let snapshots = if to.is_none() {
+        refresh(cfg)?
+    } else {
+        Vec::new()
+    };
+    switch_to_ep(
+        &ep,
+        &State::path()?,
+        cfg,
+        to,
+        session,
+        reason,
+        now_ms(),
+        &snapshots,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_to_ep(
+    ep: &Endpoint,
+    path: &Path,
+    cfg: &Config,
+    to: Option<&str>,
+    session: Option<&str>,
+    reason: Option<&str>,
+    now: i64,
+    snapshots: &[QuotaSnapshot],
+) -> Result<SwitchReport> {
+    let mut state = State::load_from(path)?;
+    let clock = Clock::now(&cfg.arbiter)?;
+
+    // The target: explicit and allowlisted, or the policy's current pick.
+    let (switch_provider, model, detail);
+    match to {
+        Some(text) => {
+            let Some((provider, model_id)) = text.split_once('/') else {
+                return Err(Error::InvalidInput {
+                    msg: format!("expected PROVIDER/MODEL, got {text:?}"),
+                });
+            };
+            let Some((_, _, rule)) = provider_for(&cfg.arbiter, provider, model_id) else {
+                return Err(Error::InvalidInput {
+                    msg: format!("{provider}/{model_id} is not in the arbiter's allowlist"),
+                });
+            };
+            if rule.tier == crate::config::ModelTier::Flagship {
+                return Err(Error::InvalidInput {
+                    msg: format!("{provider}/{model_id} is flagship — switch to it by hand"),
+                });
+            }
+            switch_provider = provider.to_owned();
+            model = model_id.to_owned();
+            detail = reason
+                .map(str::to_owned)
+                .unwrap_or_else(|| "switched by `mdrv-oc arbiter switch`".to_owned());
+        }
+        None => {
+            let inbox = path.with_file_name("arbiter-failures.jsonl");
+            drain_failures_from(&inbox, &mut state, cfg, &clock, now)?;
+            let decision = evaluate_with(&cfg.arbiter, &clock, snapshots, &state.held, &state.down);
+            let Some(pick) = &decision.pick else {
+                return Err(Error::InvalidInput {
+                    msg: "no provider qualifies right now — see `arbiter explain`".into(),
+                });
+            };
+            switch_provider = pick.switch_provider.clone();
+            model = pick.model.clone();
+            detail = reason
+                .map(str::to_owned)
+                .unwrap_or_else(|| soft_reason(&decision, &format!("{switch_provider}/{model}")));
+        }
+    }
+    let target = format!("{switch_provider}/{model}");
+
+    // The session: named (id or unique prefix) or the caller's active one.
+    let listing = server::sessions(ep, 100)?;
+    let chosen: &ServerSession = match session {
+        Some(id) => {
+            let matches: Vec<&ServerSession> = listing
+                .iter()
+                .filter(|s| s.id == id || s.id.starts_with(id))
+                .collect();
+            match matches.as_slice() {
+                [one] => one,
+                [] => {
+                    return Err(Error::InvalidInput {
+                        msg: format!("no session matches {id:?}"),
+                    });
+                }
+                _ => {
+                    let ids: Vec<&str> = matches.iter().map(|s| s.id.as_str()).collect();
+                    return Err(Error::InvalidInput {
+                        msg: format!("several sessions match {id:?}: {}", ids.join(", ")),
+                    });
+                }
+            }
+        }
+        None => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let active: std::collections::BTreeSet<String> =
+                server::active_session_ids(ep)?.into_iter().collect();
+            let matches: Vec<&ServerSession> = listing
+                .iter()
+                .filter(|s| {
+                    s.parent_id.is_none()
+                        && active.contains(&s.id)
+                        && s.directory.as_deref() == Some(cwd.to_string_lossy().as_ref())
+                })
+                .collect();
+            match matches.as_slice() {
+                [one] => one,
+                [] => {
+                    return Err(Error::InvalidInput {
+                        msg: "no active session runs in this directory — pass --session".into(),
+                    });
+                }
+                _ => {
+                    let ids: Vec<&str> = matches.iter().map(|s| s.id.as_str()).collect();
+                    return Err(Error::InvalidInput {
+                        msg: format!(
+                            "several active sessions run in this directory: {} — pass --session",
+                            ids.join(", ")
+                        ),
+                    });
+                }
+            }
+        }
+    };
+    if chosen.parent_id.is_some() {
+        return Err(Error::InvalidInput {
+            msg: format!(
+                "session {} is a subagent; the arbiter leaves those to their parent",
+                chosen.id
+            ),
+        });
+    }
+    let current = chosen
+        .model
+        .as_ref()
+        .map(|m| format!("{}/{}", m.provider, m.id))
+        .ok_or_else(|| Error::InvalidInput {
+            msg: format!("session {} has no model to switch from", chosen.id),
+        })?;
+    if current == target {
+        return Ok(SwitchReport {
+            session: chosen.id.clone(),
+            from: current,
+            to: target,
+            moved: false,
+            detail: "already there".into(),
+        });
+    }
+
+    server::switch_model(ep, &chosen.id, &switch_provider, &model)?;
+    let blank = QuotaSnapshot::empty(
+        &pick_quota_id(&cfg.arbiter, &switch_provider),
+        &switch_provider,
+    );
+    let leaving = snapshots
+        .iter()
+        .find(|s| s.provider == pick_quota_id(&cfg.arbiter, &switch_provider))
+        .unwrap_or(&blank);
+    let text = notice(cfg, &current, &target, &detail, None, leaving, now);
+    let _ = server::synthetic(ep, &chosen.id, &text);
+
+    let entry = state.sessions.entry(chosen.id.clone()).or_default();
+    entry.seen = Some(target.clone());
+    entry.seen_since_ms = now;
+    entry.applied = Some(target.clone());
+    entry.applied_at_ms = Some(now);
+    entry.error = None;
+    state.save_to(path)?;
+    log(
+        &clock,
+        "switch",
+        &chosen.id,
+        &format!("{current} → {target} ({detail})"),
+    );
+    Ok(SwitchReport {
+        session: chosen.id.clone(),
+        from: current,
+        to: target,
+        moved: true,
+        detail,
+    })
+}
+
+/// The quota id an OpenCode provider id is known as: itself, or the
+/// provider whose `switch_provider` spells it.
+fn pick_quota_id(cfg: &crate::config::ArbiterConfig, switch_provider: &str) -> String {
+    canonical_provider(cfg, switch_provider)
+        .unwrap_or(switch_provider)
+        .to_owned()
+}
+
+/// Map an OpenCode provider id to the arbiter's quota id. `zai-coding-sleev`
+/// is the OpenCode id of the `zai-coding-plan` quota, and failure reports
+/// (the plugin's inbox lines) name the OpenCode id.
+fn canonical_provider<'a>(cfg: &'a crate::config::ArbiterConfig, id: &'a str) -> Option<&'a str> {
+    if cfg.providers.contains_key(id) {
+        return Some(id);
+    }
+    cfg.providers
+        .iter()
+        .find(|(_, p)| p.switch_provider.as_deref() == Some(id))
+        .map(|(key, _)| key.as_str())
+}
+
+// ---------------------------------------------------------------------------
 // Circuit breaker: providers whose calls fail
 // ---------------------------------------------------------------------------
 
@@ -445,12 +682,10 @@ pub fn mark_down_at(
 /// provider trip the breaker, and the file is emptied either way, so a
 /// failure is counted once.
 fn drain_failures(state: &mut State, cfg: &Config) -> Result<()> {
-    let Ok(dir) = state_dir() else {
-        return Ok(());
-    };
+    let path = State::path()?.with_file_name("arbiter-failures.jsonl");
     let now = now_ms();
     let clock = Clock::now(&cfg.arbiter)?;
-    drain_failures_from(&dir.join("arbiter-failures.jsonl"), state, cfg, &clock, now)
+    drain_failures_from(&path, state, cfg, &clock, now)
 }
 
 fn drain_failures_from(
@@ -472,16 +707,17 @@ fn drain_failures_from(
         let Ok(line) = serde_json::from_str::<FailureLine>(line) else {
             continue;
         };
-        if !cfg.arbiter.providers.contains_key(&line.provider) {
+        let Some(id) = canonical_provider(&cfg.arbiter, &line.provider) else {
             continue;
-        }
+        };
+        let id = id.to_owned();
         let at = line.at_ms.unwrap_or(now);
         if now.saturating_sub(at) > FAILURE_WINDOW_MS {
             continue;
         }
-        *hits.entry(line.provider.clone()).or_insert(0) += 1;
+        *hits.entry(id.clone()).or_insert(0) += 1;
         if let Some(error) = line.error {
-            last.insert(line.provider, error);
+            last.insert(id, error);
         }
     }
     for (id, hits) in hits {
@@ -2336,6 +2572,250 @@ order = ["zai-coding-plan", "zaleris"]
                 .unwrap()
                 .cleared
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_moves_a_session_and_is_idempotent() {
+        let dir = scratch("switch-move");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arbiter.json");
+        let cfg = config("");
+        let mock = mock_with(
+            &listing(&[on("zai-coding-sleev", "glm-5.3-flash")]),
+            ACTIVE,
+            &[],
+        );
+
+        let report = switch_to_ep(
+            &ep(&mock),
+            &path,
+            &cfg,
+            Some(ZALERIS),
+            Some("ses_1"),
+            None,
+            NOW,
+            &[],
+        )
+        .unwrap();
+        assert!(report.moved);
+        assert_eq!(report.session, "ses_1");
+        assert_eq!(report.from, ZAI_FLASH);
+        assert_eq!(report.to, ZALERIS);
+        let state = State::load_from(&path).unwrap();
+        assert_eq!(state.sessions["ses_1"].applied.as_deref(), Some(ZALERIS));
+        let switch = last_body_of(&mock, "post /api/session/ses_1/model");
+        assert!(
+            switch.contains(r#""providerid":"zaleris""#) && switch.contains("deepseek"),
+            "switch: {switch}"
+        );
+
+        // Already on the target: a no-op, no second switch. The listing has
+        // to reflect the move — the mock keeps answering the first one.
+        let moved_mock = mock_with(
+            &listing(&[on("zaleris", "deepseek-v4.1-flash-1214")]),
+            ACTIVE,
+            &[],
+        );
+        let again = switch_to_ep(
+            &ep(&moved_mock),
+            &path,
+            &cfg,
+            Some(ZALERIS),
+            Some("ses_1"),
+            None,
+            NOW,
+            &[],
+        )
+        .unwrap();
+        assert!(!again.moved && again.detail == "already there");
+        assert_eq!(hits(&moved_mock, "post /api/session/ses_1/model"), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_explicit_switch_checks_the_allowlist_and_the_spelling() {
+        let dir = scratch("switch-check");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arbiter.json");
+        let cfg = config("");
+        let mock = mock_with(
+            &listing(&[on("zai-coding-sleev", "glm-5.3-flash")]),
+            ACTIVE,
+            &[],
+        );
+
+        let flagship = switch_to_ep(
+            &ep(&mock),
+            &path,
+            &cfg,
+            Some("zai-coding-sleev/glm-5.4"),
+            Some("ses_1"),
+            None,
+            NOW,
+            &[],
+        );
+        assert!(flagship.unwrap_err().to_string().contains("flagship"));
+
+        let unknown = switch_to_ep(
+            &ep(&mock),
+            &path,
+            &cfg,
+            Some("nope/model"),
+            Some("ses_1"),
+            None,
+            NOW,
+            &[],
+        );
+        assert!(unknown.unwrap_err().to_string().contains("allowlist"));
+
+        let malformed = switch_to_ep(
+            &ep(&mock),
+            &path,
+            &cfg,
+            Some("just-a-model"),
+            Some("ses_1"),
+            None,
+            NOW,
+            &[],
+        );
+        assert!(
+            malformed
+                .unwrap_err()
+                .to_string()
+                .contains("PROVIDER/MODEL")
+        );
+
+        let unmatched = switch_to_ep(
+            &ep(&mock),
+            &path,
+            &cfg,
+            Some(ZALERIS),
+            Some("ses_none"),
+            None,
+            NOW,
+            &[],
+        );
+        assert!(
+            unmatched
+                .unwrap_err()
+                .to_string()
+                .contains("no session matches")
+        );
+
+        // A subagent is never moved.
+        let rows = session_row("ses_1", "zai-coding-sleev", "glm-5.3-flash", Some("ses_0"));
+        let mock = mock_with(&listing(&[rows]), ACTIVE, &[]);
+        let sub = switch_to_ep(
+            &ep(&mock),
+            &path,
+            &cfg,
+            Some(ZALERIS),
+            Some("ses_1"),
+            None,
+            NOW,
+            &[],
+        );
+        assert!(sub.unwrap_err().to_string().contains("subagent"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_auto_follows_the_pick_and_the_breaker() {
+        let dir = scratch("switch-auto");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arbiter.json");
+        let cfg = config("");
+        let mock = mock_with(
+            &listing(&[on("zai-coding-sleev", "glm-5.3-flash")]),
+            ACTIVE,
+            &[],
+        );
+
+        // Two failures reported under the OpenCode id alias: they trip the
+        // quota id `zai-coding-plan`.
+        fs::write(
+            path.with_file_name("arbiter-failures.jsonl"),
+            format!(
+                "{{\"provider\":\"zai-coding-sleev\",\"at_ms\":{},\"error\":\"reached its limit\"}}\n{{\"provider\":\"zai-coding-sleev\",\"at_ms\":{},\"error\":\"reached its limit\"}}\n",
+                NOW - MIN,
+                NOW - 2 * MIN
+            ),
+        )
+        .unwrap();
+
+        // Auto picks past the marked-down Z.AI (which the session is on)
+        // onto zaleris, spelled as OpenCode's provider id.
+        let report = switch_to_ep(
+            &ep(&mock),
+            &path,
+            &cfg,
+            None,
+            Some("ses_1"),
+            None,
+            NOW,
+            &healthy(),
+        )
+        .unwrap();
+        assert!(report.moved);
+        assert_eq!(report.to, ZALERIS);
+        let state = State::load_from(&path).unwrap();
+        assert!(state.down.contains_key("zai-coding-plan"));
+        let switch = last_body_of(&mock, "post /api/session/ses_1/model");
+        assert!(
+            switch.contains(r#""providerid":"zaleris""#) && switch.contains("deepseek"),
+            "switch: {switch}"
+        );
+
+        // No pick left: refused with a pointer at `explain`. Z.AI stays
+        // down; now zaleris fails too, under its own (unaliased) id.
+        fs::write(
+            path.with_file_name("arbiter-failures.jsonl"),
+            format!(
+                "{{\"provider\":\"zaleris\",\"at_ms\":{}}}\n{{\"provider\":\"zaleris\",\"at_ms\":{}}}\n{{\"provider\":\"zai-coding-sleev\",\"at_ms\":{}}}\n{{\"provider\":\"zai-coding-sleev\",\"at_ms\":{}}}\n",
+                NOW, NOW, NOW, NOW
+            ),
+        )
+        .unwrap();
+        let nothing = switch_to_ep(
+            &ep(&mock),
+            &path,
+            &cfg,
+            None,
+            Some("ses_1"),
+            None,
+            NOW + 4 * 60_000,
+            &healthy(),
+        );
+        assert!(
+            nothing
+                .unwrap_err()
+                .to_string()
+                .contains("no provider qualifies")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failures_reported_under_the_opencode_provider_id_trip_the_quota() {
+        let dir = scratch("switch-alias");
+        fs::create_dir_all(&dir).unwrap();
+        let inbox = dir.join("arbiter-failures.jsonl");
+        fs::write(
+            &inbox,
+            format!(
+                "{{\"provider\":\"zai-coding-sleev\",\"at_ms\":{}}}\n{{\"provider\":\"zai-coding-sleev\",\"at_ms\":{}}}\n{{\"provider\":\"nope\",\"at_ms\":{}}}\n",
+                NOW, NOW - MIN, NOW
+            ),
+        )
+        .unwrap();
+        let cfg = config("");
+        let clock = Clock::now(&cfg.arbiter).unwrap();
+        let mut state = State::default();
+        drain_failures_from(&inbox, &mut state, &cfg, &clock, NOW).unwrap();
+        assert!(state.down.contains_key("zai-coding-plan"));
+        assert!(!state.down.contains_key("zaleris"));
+        assert!(fs::read_to_string(&inbox).unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -19,13 +19,14 @@ use mdrv_oc as oc;
 
 use crate::commands::{
     EditArgs, Output, PromptArgs, cmd_arbiter_explain, cmd_arbiter_fail, cmd_arbiter_pick,
-    cmd_arbiter_reset, cmd_arbiter_status, cmd_config_edit, cmd_config_get, cmd_config_path,
-    cmd_config_set, cmd_config_unset, cmd_daemon, cmd_daemon_status, cmd_project_list,
-    cmd_project_show, cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list, cmd_quota_check,
-    cmd_quota_doctor, cmd_quota_history, cmd_quota_list, cmd_quota_spec_new, cmd_quota_status,
-    cmd_quota_test, cmd_quota_watch, cmd_session_export, cmd_session_import, cmd_session_inspect,
-    cmd_session_list, cmd_session_list_server, cmd_session_move, cmd_session_prompt,
-    cmd_session_show, cmd_session_sync, cmd_tui, cmd_tui_extract, first_line, open_db,
+    cmd_arbiter_plugin, cmd_arbiter_reset, cmd_arbiter_status, cmd_arbiter_switch, cmd_config_edit,
+    cmd_config_get, cmd_config_path, cmd_config_set, cmd_config_unset, cmd_daemon,
+    cmd_daemon_status, cmd_project_list, cmd_project_show, cmd_prompt_cancel, cmd_prompt_edit,
+    cmd_prompt_list, cmd_quota_check, cmd_quota_doctor, cmd_quota_history, cmd_quota_list,
+    cmd_quota_spec_new, cmd_quota_status, cmd_quota_test, cmd_quota_watch, cmd_session_export,
+    cmd_session_import, cmd_session_inspect, cmd_session_list, cmd_session_list_server,
+    cmd_session_move, cmd_session_prompt, cmd_session_show, cmd_session_sync, cmd_tui,
+    cmd_tui_extract, first_line, open_db,
 };
 
 // ---------------------------------------------------------------------------
@@ -528,6 +529,38 @@ pub enum ArbiterCommand {
         #[arg(long)]
         clear: bool,
     },
+
+    /// Move a session to another allowlisted model, or to whatever the
+    /// arbiter currently picks (no --to). This is what agents and the
+    /// failover plugin call; idempotent — a session already on the target
+    /// is left alone.
+    Switch {
+        /// The model to move to, as PROVIDER/MODEL (OpenCode's spelling).
+        /// Without it: the arbiter's current pick.
+        #[arg(long, value_name = "MODEL")]
+        to: Option<String>,
+
+        /// The session to move (id or unique prefix); default: the active
+        /// session of the current directory.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+
+        /// Why, recorded in the log and included in the session's notice.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+
+    /// Install the failover plugin into OpenCode's plugin directory
+    /// (~/.config/opencode/plugins/). OpenCode picks plugins up on reload.
+    Plugin {
+        /// Write the plugin here instead of OpenCode's default directory.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+
+        /// Overwrite an existing plugin file.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 /// When `--color` should paint. `auto` follows the terminal and $NO_COLOR.
@@ -965,6 +998,16 @@ pub fn run(cli: Cli) -> Result<()> {
                 clear,
             } => {
                 cmd_arbiter_fail(&provider, minutes, reason.as_deref(), clear, output)?;
+            }
+            ArbiterCommand::Switch {
+                to,
+                session,
+                reason,
+            } => {
+                cmd_arbiter_switch(to.as_deref(), session.as_deref(), reason.as_deref(), output)?;
+            }
+            ArbiterCommand::Plugin { dir, force } => {
+                cmd_arbiter_plugin(dir.as_deref(), force, output)?;
             }
         },
         Command::Quota { action } => match action {

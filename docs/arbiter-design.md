@@ -239,14 +239,17 @@ Two ways to mark a provider down:
 - `mdrv-oc arbiter fail PROVIDER [--minutes N] [--reason TEXT]` — by hand or
   from a script, the moment retries start failing. Default mark: 10 minutes.
   `--clear` brings the provider back ahead of the mark.
-- An OpenCode plugin (phase 2) appends one JSON line per failure to
+- An OpenCode plugin appends one JSON line per failure to
   `<state-dir>/arbiter-failures.jsonl`:
   `{"provider":"zaleris","at_ms":1769900000000,"error":"Our provider has reached its limit."}`.
   The daemon drains the inbox on every tick; two failures of the same
   provider within 10 minutes mark it down for 10 minutes, with the first
-  error recorded as the reason. Unknown providers and stale lines are
-  ignored. This file is the sensor contract — nothing else is wired into
-  OpenCode until phase 2.
+  error recorded as the reason. Lines may name the provider by its OpenCode
+  id — the drain canonicalizes through `[arbiter.providers.<id>]
+  switch_provider` (so `zai-coding-sleev` trips `zai-coding-plan`) — and
+  unknown providers and stale lines are ignored. This file is the whole
+  sensor contract. `mdrv-oc arbiter plugin` installs the plugin; see
+  "The OpenCode plugin" below.
 
 ### What sessions do with a pick
 
@@ -335,9 +338,45 @@ unit whenever the spec can expose them:
 - `mdrv-oc arbiter fail PROVIDER [--minutes N] [--reason TEXT] [--clear]` —
   take a provider out the moment its calls fail (see "Upstream failures");
   sessions on it are moved off and the pick skips it until the mark expires.
+- `mdrv-oc arbiter switch [--to PROVIDER/MODEL] [--session ID] [--reason TEXT]`
+  — the agent-facing switch. With `--to`, any allowlisted default-tier model;
+  flagship is refused (it is manual-only). Without `--to`, the current pick —
+  this also drains the failures inbox first, so the plugin's `--auto` call
+  sees a fresh breaker state. `--session` takes an id or unique id prefix;
+  without it the session is inferred from the working directory (the one
+  active top-level session whose `directory` is the cwd). The switch is
+  idempotent (already there → no-op), refused for subagents, and recorded in
+  the arbiter's state like its own switches — the daemon does not treat it
+  as a manual choice.
+- `mdrv-oc arbiter plugin [--dir DIR] [--force]` — install the bundled
+  OpenCode plugin (below) into `~/.config/opencode/plugins/mdrv-oc-arbiter.mjs`.
 - `mdrv-oc arbiter reset [SESSION] [--restore-config]` — forget manual
   cooldowns, held-out providers and session history, optionally returning the
   patched agents to OpenCode's default model.
+
+### The OpenCode plugin
+
+`mdrv-oc arbiter plugin` writes a single-file JS plugin
+(`~/.config/opencode/plugins/mdrv-oc-arbiter.mjs`, default export
+`{ id, setup }` — the shape that works on OpenCode 2 here). It registers the
+`retry` hook, which OpenCode calls on every provider failure it considers
+retrying (attempt 1 is the request itself):
+
+1. Every failure is appended to `arbiter-failures.jsonl` — after two
+   failures within 10 minutes the daemon's circuit breaker takes the
+   provider out (the provider id may need the `switch_provider` alias, see
+   "Upstream failures").
+2. From the first retry onward, on the failure classes that will not heal
+   by waiting (HTTP 402/429, `insufficient_coins`, "reached its limit"), it
+   asks `mdrv-oc arbiter switch --auto --session <id>` to move this session
+   to the current pick. `--auto` drains the inbox first, so the breaker
+   trips inside the same call and the pick falls past the failing provider.
+   OpenCode's own retry policy is untouched — the hook never vetoes it.
+
+The plugin never throws into OpenCode: hooks that cannot register are
+skipped, and any `mdrv-oc` error just leaves the retry to OpenCode's policy.
+It is inert unless `[arbiter] enabled = true`.
+
 - `mdrv-oc arbiter switch --to PROVIDER/MODEL` — phase 2, agent-initiated and
   allowlist-checked.
 
@@ -345,8 +384,8 @@ unit whenever the spec can expose them:
 
 1. ✅ Arbiter config schema, absolute remaining values, RouterPlus spec, config
    patch client, arbiter core, daemon enforcement, CLI, docs.
-2. OpenCode plugin for retry-driven failover (`402`/`429`/`insufficient_coins`
-   → failover) and an agent-facing `arbiter switch --to`.
+2. ✅ OpenCode plugin (retry-driven breaker sensor + `--auto` failover) and the
+   agent-facing `arbiter switch` command.
 3. Pi virtual-model extension (`arbiter/auto`) using the same `pick --json`.
 4. Chinese public-holiday table for OpenKodo off-peak, RouterPlus balance
    command plugin, history/audit views.

@@ -1,7 +1,9 @@
 // ---------------------------------------------------------------------------
 // commands/arbiter.rs — the `mdrv-oc arbiter` family: what the policy picks
 // (`pick`), why (`explain`), what the daemon is doing about it (`status`),
-// and forgetting what it remembers (`reset`).
+// taking a provider out (`fail`), moving one session by hand (`switch`),
+// installing the OpenCode failover plugin (`plugin`), and forgetting what
+// the arbiter remembers (`reset`).
 //
 // `pick` and `explain` only read: the daemon is what moves sessions and
 // patches the agents' default model. With `--at` they are pure policy —
@@ -16,6 +18,7 @@ use std::fmt::Write;
 
 use anyhow::Result;
 
+use mdrv_oc::Error;
 use mdrv_oc::config::Config;
 use mdrv_oc::quota::arbiter::enforce::{self, State};
 use mdrv_oc::quota::arbiter::{Candidate, Clock, Decision, Held, Pick, WindowView, evaluate};
@@ -554,6 +557,101 @@ pub(crate) fn cmd_arbiter_fail(
     Ok(())
 }
 
+/// `arbiter switch [--to MODEL] [--session ID] [--reason TEXT]` — move one
+/// session to another allowlisted model, or to the arbiter's current pick.
+pub(crate) fn cmd_arbiter_switch(
+    to: Option<&str>,
+    session: Option<&str>,
+    reason: Option<&str>,
+    out: Output,
+) -> Result<()> {
+    let cfg = Config::load()?;
+    let report = enforce::switch_to(&cfg, to, session, reason)?;
+    out.emit(
+        &serde_json::json!({
+            "session": report.session,
+            "from": report.from,
+            "to": report.to,
+            "moved": report.moved,
+            "detail": report.detail,
+        }),
+        || {
+            if report.moved {
+                println!(
+                    "arbiter: {} moved from {} to {} ({})",
+                    report.session, report.from, report.to, report.detail
+                );
+            } else {
+                println!(
+                    "arbiter: {} already runs {} — nothing to do",
+                    report.session, report.to
+                );
+            }
+        },
+    );
+    Ok(())
+}
+
+const PLUGIN_SOURCE: &str = include_str!("../plugin/mdrv-oc-arbiter.mjs");
+const PLUGIN_FILE: &str = "mdrv-oc-arbiter.mjs";
+
+/// `arbiter plugin [--dir DIR] [--force]` — install the failover plugin
+/// into OpenCode's plugin directory. It reports provider failures into
+/// mdrv-oc's breaker inbox and moves a failing session to the pick.
+pub(crate) fn cmd_arbiter_plugin(
+    dir: Option<&std::path::Path>,
+    force: bool,
+    out: Output,
+) -> Result<()> {
+    let target_dir = match dir {
+        Some(dir) => dir.to_path_buf(),
+        None => plugin_dir()?,
+    };
+    let target = target_dir.join(PLUGIN_FILE);
+    if target.exists() && !force {
+        return Err(Error::InvalidInput {
+            msg: format!("{} exists — pass --force to overwrite it", target.display()),
+        }
+        .into());
+    }
+    std::fs::create_dir_all(&target_dir)?;
+    std::fs::write(&target, PLUGIN_SOURCE)?;
+    out.emit(
+        &serde_json::json!({ "path": target.display().to_string() }),
+        || {
+            println!("arbiter: installed {}", target.display());
+            println!(
+                "OpenCode picks plugins up on reload — restart the server or run /reload if it does not."
+            );
+        },
+    );
+    Ok(())
+}
+
+/// Where OpenCode keeps single-file plugins: `plugins/` next to whatever
+/// config file it would load ($OPENCODE_CONFIG, else the XDG config dir).
+fn plugin_dir() -> Result<std::path::PathBuf> {
+    if let Some(path) = mdrv_oc::quota::credential::opencode_config_path()
+        && let Some(parent) = path.parent()
+    {
+        return Ok(parent.join("plugins"));
+    }
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
+        && !dir.is_empty()
+    {
+        return Ok(std::path::PathBuf::from(dir)
+            .join("opencode")
+            .join("plugins"));
+    }
+    let home = std::env::var_os("HOME").ok_or_else(|| Error::InvalidInput {
+        msg: "no HOME and no OpenCode config found — pass --dir".into(),
+    })?;
+    Ok(std::path::PathBuf::from(home)
+        .join(".config")
+        .join("opencode")
+        .join("plugins"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,5 +892,29 @@ mod tests {
         );
         let after = text.lines().position(|line| line == back).unwrap() + 1;
         assert_eq!(text.lines().nth(after), Some("held out: none"));
+    }
+
+    #[test]
+    fn plugin_install_writes_the_bundled_file_and_refuses_to_clobber() {
+        let dir = std::env::temp_dir().join(format!(
+            "mdrv-oc-arbiter-plugin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let plugin = dir.join(PLUGIN_FILE);
+
+        // First install writes the bundled source.
+        cmd_arbiter_plugin(Some(&dir), false, Output::Human).unwrap();
+        let text = std::fs::read_to_string(&plugin).unwrap();
+        assert!(text.contains("register(ctx?.session, \"retry\""));
+        assert!(text.contains("export default { id: PLUGIN_ID, setup }"));
+
+        // A second install needs --force.
+        assert!(cmd_arbiter_plugin(Some(&dir), false, Output::Human).is_err());
+        cmd_arbiter_plugin(Some(&dir), true, Output::Human).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

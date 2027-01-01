@@ -442,6 +442,8 @@ zaleris/deepseek-v4.1-flash-1214
 $ mdrv-oc arbiter explain             # the decision, every candidate's verdict
 $ mdrv-oc arbiter status              # what the daemon has done
 $ mdrv-oc arbiter fail zaleris --minutes 10 --reason "upstream limit"
+$ mdrv-oc arbiter plugin              # install the OpenCode plugin
+$ mdrv-oc arbiter switch --to zai-coding-sleev/glm-5.3-flash
 $ mdrv-oc arbiter reset --restore-config
 ```
 
@@ -452,6 +454,12 @@ or restarts), marks one down on repeated upstream failures
 to), respects manual `/model` choices for a configurable cooldown, and keeps
 subagents and sessions outside the allowlist alone. `arbiter reset
 --restore-config` puts the patched agents back to the model they had before.
+
+The installed OpenCode plugin feeds the failure inbox from OpenCode's retry
+hook and moves a failing session to the current pick from the first retry on
+(`402`/`429`/`insufficient_coins`/"reached its limit"), so an outage costs
+one failed round-trip instead of a retry loop. Agents can also fail over
+themselves: `mdrv-oc arbiter switch --auto` (or `--to PROVIDER/MODEL`).
 
 ## Safety
 
