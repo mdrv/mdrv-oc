@@ -18,6 +18,7 @@
 //   [quota.format]          text templates: line, detail, warn, stop, resume
 //   [quota.providers.<id>]  per-provider overrides, `enabled = false`
 //   [quota.commands.<id>]   command plugins (a program printing a snapshot)
+//   [arbiter]               quota arbiter: providers, window limits, schedule
 // ===========================================================================
 
 use std::collections::BTreeMap;
@@ -33,13 +34,31 @@ pub const DEFAULT_INTERVAL_SECS: u64 = 60;
 /// Default used-percent at which a snapshot becomes `warn` and `stop`.
 pub const DEFAULT_WARN_PCT: f64 = 97.0;
 pub const DEFAULT_STOP_PCT: f64 = 99.0;
+/// Default seconds a manual `/model` choice is respected by the arbiter.
+pub const DEFAULT_MANUAL_COOLDOWN_SECS: u64 = 1800;
+/// Default minimum seconds the arbiter stays with one provider.
+pub const DEFAULT_MIN_STAY_SECS: u64 = 600;
+/// Default used-percent below which the arbiter resumes normal order.
+pub const DEFAULT_RESUME_PCT: f64 = 80.0;
 
-/// The whole configuration file. Only `[quota]` exists today; the shape is
-/// ready for more sections.
+/// `arbiter.default_max_pct`: the `max_pct` of a window the config names
+/// no limit for.
+pub const DEFAULT_SWITCH_PCT: f64 = 95.0;
+
+/// `arbiter.min_eta_minutes`: a provider whose primary window is about to
+/// run dry is not worth moving to.
+pub const DEFAULT_MIN_ETA_MINUTES: f64 = 10.0;
+
+/// `arbiter.agents`: the agents whose default model follows the pick.
+pub const DEFAULT_AGENTS: [&str; 2] = ["build", "plan"];
+
+/// The whole configuration file. `[quota]` and `[arbiter]` exist today; the
+/// shape is ready for more sections.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub quota: QuotaConfig,
+    pub arbiter: ArbiterConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,6 +334,11 @@ pub struct Format {
     /// (`[[quota.routes]]`). `{target}` holds `PROVIDER/MODEL`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
+    /// Sent when the arbiter switches a session to the model it picked.
+    /// `{from}`/`{to}` are `PROVIDER/MODEL`, `{reason}` the verdict that
+    /// moved it, `{schedule}` the entry in force.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch: Option<String>,
 }
 
 impl Format {
@@ -326,9 +350,283 @@ impl Format {
             "stop" => self.stop.as_deref(),
             "resume" => self.resume.as_deref(),
             "route" => self.route.as_deref(),
+            "switch" => self.switch.as_deref(),
             _ => None,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// [arbiter]
+// ---------------------------------------------------------------------------
+
+/// The `[arbiter]` section — the quota-aware model arbiter (see
+/// `docs/arbiter-design.md`). Disabled by default; every value is still
+/// parsed and validated while disabled, so a typo fails loudly before the
+/// arbiter is switched on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArbiterConfig {
+    /// Run the arbiter on the daemon tick. Default off.
+    pub enabled: bool,
+    /// IANA time zone the schedule windows are read in, e.g.
+    /// `"Asia/Jakarta"`. `None` uses the system local zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Seconds a manual `/model` choice is respected before the arbiter
+    /// resumes.
+    pub manual_cooldown_secs: u64,
+    /// Minimum seconds the arbiter stays with one provider before
+    /// reconsidering (no flapping).
+    pub min_stay_secs: u64,
+    /// Used percent below which the arbiter switches back to normal order.
+    pub resume_pct: f64,
+    /// `max_pct` for every window the config names no limit for — an
+    /// unconfigured window is still never run into the ground.
+    pub default_max_pct: f64,
+    /// A provider whose primary window, at the current burn rate, is this
+    /// close to full is left out as a target (sessions already there stay).
+    /// `0` turns the rule off.
+    pub min_eta_minutes: f64,
+    /// OpenCode agents whose default model follows the pick, so new
+    /// sessions start on it. Empty disables that.
+    pub agents: Vec<String>,
+    /// Providers the arbiter may use, keyed by the quota provider id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ArbiterProvider>,
+    /// Time windows, each with a provider order of its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub schedule: Vec<ScheduleEntry>,
+}
+
+impl Default for ArbiterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timezone: None,
+            manual_cooldown_secs: DEFAULT_MANUAL_COOLDOWN_SECS,
+            min_stay_secs: DEFAULT_MIN_STAY_SECS,
+            resume_pct: DEFAULT_RESUME_PCT,
+            default_max_pct: DEFAULT_SWITCH_PCT,
+            min_eta_minutes: DEFAULT_MIN_ETA_MINUTES,
+            agents: DEFAULT_AGENTS.iter().map(|a| (*a).to_owned()).collect(),
+            providers: BTreeMap::new(),
+            schedule: Vec::new(),
+        }
+    }
+}
+
+/// `[arbiter.providers.<id>]` — one provider the arbiter may switch to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArbiterProvider {
+    /// `false` takes the provider out of the rotation without deleting the
+    /// entry. Default: on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// The OpenCode provider id sessions are switched to. Default: the
+    /// map key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch_provider: Option<String>,
+    /// The model allowlist. Automatic switches and `[[quota.routes]]`
+    /// targets may only use `default` tier models from it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelRule>,
+    /// Usage window limits, keyed by window name (`5h`, `7d`, `daily`, …).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub windows: BTreeMap<String, WindowLimit>,
+}
+
+/// One entry of a provider's model allowlist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRule {
+    /// The OpenCode model id, e.g. `"glm-5.3-flash"`.
+    pub id: String,
+    /// `default` models may be switched to automatically; `flagship` is
+    /// manual-only. Default: `default`.
+    #[serde(default)]
+    pub tier: ModelTier,
+}
+
+/// How the arbiter may use a model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelTier {
+    /// Automatic switching and `[[quota.routes]]` targets.
+    #[default]
+    Default,
+    /// Manual choice only; the arbiter never picks it.
+    Flagship,
+}
+
+/// `[arbiter.providers.<id>.windows.<name>]` — a limit on one usage
+/// window: the arbiter treats a window at or over its limit as exhausted.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowLimit {
+    /// Used percent at which the window is exhausted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_pct: Option<f64>,
+    /// Or: exhausted when less than this remains, e.g.
+    /// `min_remaining = "0.50 usd"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_remaining: Option<Amount>,
+    /// How the reading is compared: `pct` forces the used percent,
+    /// `remaining` forces the remaining amount. `None` behaves as auto —
+    /// the provider snapshot's own measure — so a schedule override that
+    /// sets no `measure` does not reset the provider's one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure: Option<Measure>,
+}
+
+/// Which reading a window limit is compared against.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Measure {
+    /// Trust the provider snapshot's own measure.
+    #[default]
+    Auto,
+    /// Compare the used percent.
+    Pct,
+    /// Compare the remaining amount.
+    Remaining,
+}
+
+/// An amount of quota, written `"0.50 usd"` or `{ value = 0.5, unit = "usd" }`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Amount {
+    /// How much.
+    pub value: f64,
+    /// What it is counted in, lower-cased (`usd`, `coins`, …).
+    pub unit: String,
+}
+
+impl Amount {
+    /// Build an amount: the unit is trimmed and lower-cased; an empty unit
+    /// and a negative or non-finite value are rejected. The error text is
+    /// a `config_error` detail.
+    fn checked(value: f64, unit: &str) -> std::result::Result<Self, String> {
+        let unit = unit.trim().to_lowercase();
+        if unit.is_empty() {
+            return Err("unit must not be empty".into());
+        }
+        if !value.is_finite() {
+            return Err("value must be finite".into());
+        }
+        if value < 0.0 {
+            return Err("value must not be negative".into());
+        }
+        Ok(Self { value, unit })
+    }
+}
+
+/// `<value> <unit>`, e.g. `0.5 usd`.
+impl std::fmt::Display for Amount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.value, self.unit)
+    }
+}
+
+impl<'de> Deserialize<'de> for Amount {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// Reads `"0.50 usd"` or the `{ value = 0.5, unit = "usd" }` table.
+        struct AmountVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for AmountVisitor {
+            type Value = Amount;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("\"<value> <unit>\" or a table { value, unit }")
+            }
+
+            fn visit_str<E>(self, text: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let Some((value, unit)) = text.trim().split_once(' ') else {
+                    return Err(E::invalid_value(
+                        serde::de::Unexpected::Str(text),
+                        &"\"<value> <unit>\" or a table { value, unit }",
+                    ));
+                };
+                Amount::checked(value.trim().parse().map_err(E::custom)?, unit).map_err(E::custom)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut value: Option<f64> = None;
+                let mut unit: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "value" => value = Some(map.next_value()?),
+                        "unit" => unit = Some(map.next_value()?),
+                        other => {
+                            return Err(serde::de::Error::unknown_field(other, &["value", "unit"]));
+                        }
+                    }
+                }
+                let value = value.ok_or_else(|| serde::de::Error::missing_field("value"))?;
+                let unit = unit.ok_or_else(|| serde::de::Error::missing_field("unit"))?;
+                Amount::checked(value, &unit).map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_any(AmountVisitor)
+    }
+}
+
+/// One `[[arbiter.schedule]]` window: which days, which hours, which
+/// providers in which order.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScheduleEntry {
+    /// Short name for logs, e.g. `"weekday-evening"`.
+    pub name: String,
+    /// Days the window is active. Empty = every day.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<Weekday>,
+    /// Start of the window, `HH:MM` in `arbiter.timezone`. A `from` later
+    /// than `to` wraps midnight: 17:00 → 07:00 covers the night.
+    pub from: String,
+    /// End of the window, `HH:MM`, or `24:00` for midnight.
+    pub to: String,
+    /// Providers to try in order; ids from `[arbiter.providers]`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    /// Per-provider window overrides for this time window, e.g.
+    /// `thresholds.zaleris.windows.daily.max_pct = 80`. Only the fields
+    /// present replace the provider's values.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub thresholds: BTreeMap<String, ScheduleThreshold>,
+}
+
+/// `[arbiter.schedule.thresholds.<id>]` — window overrides for one
+/// provider inside a schedule entry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScheduleThreshold {
+    /// Overrides keyed by window name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub windows: BTreeMap<String, WindowLimit>,
+}
+
+/// A day of the week, written `"mon"`, `"tue"`, …
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +730,205 @@ impl Config {
                 ));
             }
         }
+        self.validate_arbiter(path)?;
+        Ok(())
+    }
+
+    /// `[arbiter]` checks. They run even while the arbiter is disabled, so
+    /// a typo does not wait to bite until the arbiter is switched on; only
+    /// the enablement requirements (providers, schedule, route targets)
+    /// are tied to `enabled`.
+    fn validate_arbiter(&self, path: &Path) -> Result<()> {
+        let a = &self.arbiter;
+        if let Some(name) = &a.timezone
+            && jiff::tz::TimeZone::get(name).is_err()
+        {
+            return Err(config_error(
+                path,
+                &format!("arbiter.timezone {name:?} is not a known IANA time zone"),
+            ));
+        }
+        if a.manual_cooldown_secs == 0 {
+            return Err(config_error(
+                path,
+                "arbiter.manual_cooldown_secs must be at least 1",
+            ));
+        }
+        if a.min_stay_secs == 0 {
+            return Err(config_error(
+                path,
+                "arbiter.min_stay_secs must be at least 1",
+            ));
+        }
+        if !(0.0..=100.0).contains(&a.resume_pct) {
+            return Err(config_error(
+                path,
+                "arbiter.resume_pct must be between 0 and 100",
+            ));
+        }
+        if !(0.0..=100.0).contains(&a.default_max_pct) {
+            return Err(config_error(
+                path,
+                "arbiter.default_max_pct must be between 0 and 100",
+            ));
+        }
+        if !a.min_eta_minutes.is_finite() || a.min_eta_minutes < 0.0 {
+            return Err(config_error(
+                path,
+                "arbiter.min_eta_minutes must be 0 or a positive number of minutes",
+            ));
+        }
+        for agent in &a.agents {
+            if agent.trim().is_empty() {
+                return Err(config_error(
+                    path,
+                    "arbiter.agents must not contain an empty agent id",
+                ));
+            }
+        }
+        for (id, p) in &a.providers {
+            let section = format!("arbiter.providers.{id}");
+            if id.trim().is_empty() {
+                return Err(config_error(
+                    path,
+                    "arbiter.providers: provider id must not be empty",
+                ));
+            }
+            if p.switch_provider
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                return Err(config_error(
+                    path,
+                    &format!("{section}: switch_provider must not be empty"),
+                ));
+            }
+            for model in &p.models {
+                if model.id.trim().is_empty() {
+                    return Err(config_error(
+                        path,
+                        &format!("{section}: model id must not be empty"),
+                    ));
+                }
+            }
+            for (window, limit) in &p.windows {
+                if window.trim().is_empty() {
+                    return Err(config_error(
+                        path,
+                        &format!("{section}: window name must not be empty"),
+                    ));
+                }
+                check_window_limit(path, &format!("{section}.windows.{window}"), limit)?;
+            }
+        }
+        for (i, entry) in a.schedule.iter().enumerate() {
+            let section = format!("arbiter.schedule[{i}]");
+            if entry.name.trim().is_empty() {
+                return Err(config_error(
+                    path,
+                    &format!("{section}: name must not be empty"),
+                ));
+            }
+            for (id, over) in &entry.thresholds {
+                if !a.providers.contains_key(id) {
+                    return Err(config_error(
+                        path,
+                        &format!(
+                            "{section}: thresholds.{id} is not a provider in arbiter.providers"
+                        ),
+                    ));
+                }
+                for (window, limit) in &over.windows {
+                    if window.trim().is_empty() {
+                        return Err(config_error(
+                            path,
+                            &format!("{section}: window name must not be empty"),
+                        ));
+                    }
+                    check_window_limit(
+                        path,
+                        &format!("{section}.thresholds.{id}.windows.{window}"),
+                        limit,
+                    )?;
+                }
+            }
+            let from = parse_hhmm(&entry.from, false).ok_or_else(|| {
+                config_error(
+                    path,
+                    &format!(
+                        "{section}: from must be HH:MM before 24:00, got {:?}",
+                        entry.from
+                    ),
+                )
+            })?;
+            let to = parse_hhmm(&entry.to, true).ok_or_else(|| {
+                config_error(
+                    path,
+                    &format!("{section}: to must be HH:MM or 24:00, got {:?}", entry.to),
+                )
+            })?;
+            if from == to {
+                return Err(config_error(
+                    path,
+                    &format!("{section}: from and to must not be equal"),
+                ));
+            }
+            for id in &entry.order {
+                if id.trim().is_empty() {
+                    return Err(config_error(
+                        path,
+                        &format!("{section}: order entries must not be empty"),
+                    ));
+                }
+                if !a.providers.contains_key(id) {
+                    return Err(config_error(
+                        path,
+                        &format!(
+                            "{section}: order entry {id:?} is not a provider in arbiter.providers"
+                        ),
+                    ));
+                }
+            }
+        }
+        if a.enabled {
+            if a.providers.is_empty() {
+                return Err(config_error(
+                    path,
+                    "arbiter.enabled needs at least one [arbiter.providers.<id>] entry",
+                ));
+            }
+            if a.schedule.is_empty() {
+                return Err(config_error(
+                    path,
+                    "arbiter.enabled needs at least one [[arbiter.schedule]] entry",
+                ));
+            }
+            // Route targets must stay inside the allowlist: the arbiter is
+            // the single source of truth, so a route cannot send sessions
+            // to a provider or model it does not manage.
+            for (i, rule) in self.quota.routes.iter().enumerate() {
+                let Some((provider, model)) = rule.target() else {
+                    continue;
+                };
+                let allowed = a.providers.iter().any(|(key, p)| {
+                    p.switch_provider.as_deref().unwrap_or(key.as_str()) == provider
+                        && p.models
+                            .iter()
+                            .any(|m| m.id == model && m.tier == ModelTier::Default)
+                });
+                if !allowed {
+                    return Err(config_error(
+                        path,
+                        &format!(
+                            "quota.routes[{i}]: target {} is not in the arbiter allowlist: the \
+                             provider must be an [arbiter.providers] key or its switch_provider \
+                             and the model must be listed there with tier = \"default\"",
+                            rule.model
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -470,6 +967,40 @@ fn check_minutes(path: &Path, section: &str, warn: Option<f64>, stop: Option<f64
         ));
     }
     Ok(())
+}
+
+/// One `[…windows.<name>]` limit: `max_pct` in 0..=100, `min_remaining` a
+/// finite, non-negative amount with a unit.
+fn check_window_limit(path: &Path, section: &str, limit: &WindowLimit) -> Result<()> {
+    if let Some(pct) = limit.max_pct
+        && !(0.0..=100.0).contains(&pct)
+    {
+        return Err(config_error(
+            path,
+            &format!("{section}: max_pct must be between 0 and 100"),
+        ));
+    }
+    if let Some(amount) = &limit.min_remaining
+        && let Err(problem) = Amount::checked(amount.value, &amount.unit)
+    {
+        return Err(config_error(
+            path,
+            &format!("{section}: min_remaining {problem}"),
+        ));
+    }
+    Ok(())
+}
+
+/// `"HH:MM"` as (hour, minute). `"24:00"` is valid only as a window end
+/// (`allow_24`).
+fn parse_hhmm(text: &str, allow_24: bool) -> Option<(u8, u8)> {
+    let (h, m) = text.trim().split_once(':')?;
+    let h: u8 = h.parse().ok()?;
+    let m: u8 = m.parse().ok()?;
+    if m > 59 || h > 23 + u8::from(allow_24) || (h == 24 && m != 0) {
+        return None;
+    }
+    Some((h, m))
 }
 
 /// `$MDRV_OC_CONFIG`, else `$XDG_CONFIG_HOME/mdrv-oc/config.toml`, else
@@ -922,5 +1453,328 @@ interval_secs = 300
                 format!("{}: {want}", path.display())
             );
         }
+    }
+
+    #[test]
+    fn arbiter_defaults_to_disabled_and_empty() {
+        let cfg = Config::parse("[quota]\n", Path::new("config.toml")).unwrap();
+        assert!(!cfg.arbiter.enabled);
+        assert!(cfg.arbiter.timezone.is_none());
+        assert_eq!(cfg.arbiter.manual_cooldown_secs, 1800);
+        assert_eq!(cfg.arbiter.min_stay_secs, 600);
+        assert_eq!(cfg.arbiter.resume_pct, 80.0);
+        assert!(cfg.arbiter.providers.is_empty());
+        assert!(cfg.arbiter.schedule.is_empty());
+    }
+
+    #[test]
+    fn arbiter_full_example_parses() {
+        let text = r#"
+[arbiter]
+enabled = true
+timezone = "Asia/Jakarta"
+manual_cooldown_secs = 1800
+min_stay_secs = 600
+resume_pct = 80
+
+[arbiter.providers.zai-coding-plan]
+switch_provider = "zai-coding-sleev"
+models = [
+  { id = "glm-5.3-flash", tier = "default" },
+  { id = "glm-5.4", tier = "flagship" },
+]
+[arbiter.providers.zai-coding-plan.windows.5h]
+max_pct = 95
+[arbiter.providers.zai-coding-plan.windows.7d]
+max_pct = 95
+
+[arbiter.providers.zaleris]
+models = [ { id = "deepseek-v4.1-flash-1214" } ]
+[arbiter.providers.zaleris.windows.daily]
+max_pct = 95
+min_remaining = "0.50 usd"
+
+[arbiter.providers.openkodo]
+models = [ { id = "deepseek-v4.1-flash-1214" } ]
+
+[arbiter.providers.routerplus]
+models = [ { id = "deepseek/deepseek-v4.1-flash-1214" } ]
+
+[[arbiter.schedule]]
+name = "weekday-evening"
+days = ["mon", "tue", "wed", "thu", "fri"]
+from = "17:00"
+to = "24:00"
+order = ["zai-coding-plan", "zaleris", "openkodo", "routerplus"]
+[arbiter.schedule.thresholds.zaleris.windows.daily]
+max_pct = 80
+"#;
+        let cfg = Config::parse(text, Path::new("config.toml")).unwrap();
+        let a = &cfg.arbiter;
+        assert!(a.enabled);
+        assert_eq!(a.timezone.as_deref(), Some("Asia/Jakarta"));
+        assert_eq!(a.manual_cooldown_secs, 1800);
+        assert_eq!(a.min_stay_secs, 600);
+        assert_eq!(a.resume_pct, 80.0);
+
+        let zai = &a.providers["zai-coding-plan"];
+        assert_eq!(zai.enabled, None);
+        assert_eq!(zai.switch_provider.as_deref(), Some("zai-coding-sleev"));
+        assert_eq!(
+            zai.models[0],
+            ModelRule {
+                id: "glm-5.3-flash".into(),
+                tier: ModelTier::Default,
+            }
+        );
+        assert_eq!(
+            zai.models[1],
+            ModelRule {
+                id: "glm-5.4".into(),
+                tier: ModelTier::Flagship,
+            }
+        );
+        assert_eq!(zai.windows["5h"].max_pct, Some(95.0));
+        assert_eq!(zai.windows["7d"].max_pct, Some(95.0));
+
+        let zaleris = &a.providers["zaleris"];
+        assert_eq!(zaleris.switch_provider, None);
+        assert_eq!(zaleris.models[0].tier, ModelTier::Default); // tier defaults
+        let daily = &zaleris.windows["daily"];
+        assert_eq!(daily.max_pct, Some(95.0));
+        let amount = daily.min_remaining.as_ref().unwrap();
+        assert_eq!(
+            amount,
+            &Amount {
+                value: 0.5,
+                unit: "usd".into(),
+            }
+        );
+        assert_eq!(amount.to_string(), "0.5 usd");
+
+        assert_eq!(a.schedule.len(), 1);
+        let entry = &a.schedule[0];
+        assert_eq!(entry.name, "weekday-evening");
+        assert_eq!(
+            entry.days,
+            [
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri
+            ]
+        );
+        assert_eq!(entry.from, "17:00");
+        assert_eq!(entry.to, "24:00");
+        assert_eq!(
+            entry.order,
+            ["zai-coding-plan", "zaleris", "openkodo", "routerplus"]
+        );
+        // The override keeps only max_pct; nothing else is wiped.
+        assert_eq!(
+            entry.thresholds["zaleris"].windows["daily"],
+            WindowLimit {
+                max_pct: Some(80.0),
+                min_remaining: None,
+                measure: None,
+            }
+        );
+    }
+
+    #[test]
+    fn arbiter_values_are_checked_even_when_disabled() {
+        let path = Path::new("config.toml");
+        let err = Config::parse("[arbiter]\ntimezone = \"Not/AZone\"\n", path).unwrap_err();
+        assert!(
+            err.to_string().contains("is not a known IANA time zone"),
+            "{err}"
+        );
+        for (text, want) in [
+            (
+                "[arbiter]\nmanual_cooldown_secs = 0\n",
+                "manual_cooldown_secs must be at least 1",
+            ),
+            (
+                "[arbiter]\nmin_stay_secs = 0\n",
+                "min_stay_secs must be at least 1",
+            ),
+            (
+                "[arbiter]\nresume_pct = 101\n",
+                "resume_pct must be between 0 and 100",
+            ),
+            (
+                "[arbiter.providers.p.windows.5h]\nmax_pct = 101\n",
+                "arbiter.providers.p.windows.5h: max_pct must be between 0 and 100",
+            ),
+            (
+                "[arbiter.providers.p]\nmodels = [{ id = \"\" }]\n",
+                "model id must not be empty",
+            ),
+            (
+                "[arbiter.providers.\"\".windows.5h]\nmax_pct = 5\n",
+                "provider id must not be empty",
+            ),
+            (
+                "[[arbiter.schedule]]\nname = \"n\"\nfrom = \"17:00\"\nto = \"16:60\"\n",
+                "to must be HH:MM or 24:00, got \"16:60\"",
+            ),
+            (
+                "[[arbiter.schedule]]\nname = \"n\"\nfrom = \"17:00\"\nto = \"07:00\"\norder = [\"\"]\n",
+                "order entries must not be empty",
+            ),
+        ] {
+            let err = Config::parse(text, path).unwrap_err();
+            assert!(err.to_string().contains(want), "{err}");
+        }
+    }
+
+    #[test]
+    fn arbiter_schedule_is_validated_and_windows_wrap_midnight() {
+        let path = Path::new("config.toml");
+        let entry = |from: &str, to: &str, order: &str| {
+            format!(
+                "[arbiter]\nenabled = true\n\n[arbiter.providers.zaleris]\nmodels = [ {{ id = \"m\" }} ]\n\n[[arbiter.schedule]]\nname = \"n\"\nfrom = \"{from}\"\nto = \"{to}\"\norder = {order}\n"
+            )
+        };
+        let err = Config::parse(&entry("17:00", "24:00", "[\"ghost\"]"), path).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("order entry \"ghost\" is not a provider in arbiter.providers"),
+            "{err}"
+        );
+
+        // Overnight: from > to wraps midnight and is fine.
+        Config::parse(&entry("17:00", "07:00", "[\"zaleris\"]"), path).unwrap();
+        Config::parse(&entry("00:00", "24:00", "[\"zaleris\"]"), path).unwrap();
+
+        // Same-day from == to is an error; from may not be 24:00.
+        let err = Config::parse(&entry("17:00", "17:00", "[\"zaleris\"]"), path).unwrap_err();
+        assert!(
+            err.to_string().contains("from and to must not be equal"),
+            "{err}"
+        );
+        let err = Config::parse(&entry("24:00", "07:00", "[\"zaleris\"]"), path).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("from must be HH:MM before 24:00, got \"24:00\""),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn route_targets_respect_the_arbiter_allowlist_only_when_enabled() {
+        let path = Path::new("config.toml");
+        let route = "[[quota.routes]]\nfrom = \"zai\"\nmodel = \"zaleris/glm-9-ultra\"\n";
+        let schedule = "[[arbiter.schedule]]\nname = \"n\"\nfrom = \"00:00\"\nto = \"24:00\"\n";
+        let zaleris =
+            "[arbiter.providers.zaleris]\nmodels = [ { id = \"deepseek-v4.1-flash-1214\" } ]\n";
+
+        // Disabled: any target still parses.
+        Config::parse(&format!("[arbiter]\n{zaleris}{route}"), path).unwrap();
+
+        // Enabled: the model is not in the allowlist.
+        let err = Config::parse(
+            &format!("[arbiter]\nenabled = true\n{zaleris}{schedule}{route}"),
+            path,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("is not in the arbiter allowlist"),
+            "{err}"
+        );
+
+        // Enabled, but flagship: manual-only, still rejected.
+        let flagship = "[arbiter.providers.zaleris]\nmodels = [ { id = \"glm-9-ultra\", tier = \"flagship\" } ]\n";
+        let err = Config::parse(
+            &format!("[arbiter]\nenabled = true\n{flagship}{schedule}{route}"),
+            path,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("is not in the arbiter allowlist"),
+            "{err}"
+        );
+
+        // Enabled and allowlisted as default: accepted.
+        let default = "[arbiter.providers.zaleris]\nmodels = [ { id = \"glm-9-ultra\" } ]\n";
+        Config::parse(
+            &format!("[arbiter]\nenabled = true\n{default}{schedule}{route}"),
+            path,
+        )
+        .unwrap();
+
+        // A target may also be matched through switch_provider.
+        let route2 =
+            "[[quota.routes]]\nfrom = \"zai\"\nmodel = \"zai-coding-sleev/glm-5.3-flash\"\n";
+        let switched = "[arbiter.providers.zai-coding-plan]\nswitch_provider = \"zai-coding-sleev\"\nmodels = [ { id = \"glm-5.3-flash\" } ]\n";
+        Config::parse(
+            &format!("[arbiter]\nenabled = true\n{switched}{schedule}{route2}"),
+            path,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn amounts_and_window_limits_parse_and_reject_bad_values() {
+        let path = Path::new("config.toml");
+        let limit = |body: &str| {
+            Config::parse(
+                &format!("[arbiter.providers.zaleris.windows.daily]\n{body}"),
+                path,
+            )
+            .unwrap()
+            .arbiter
+            .providers["zaleris"]
+                .windows["daily"]
+                .clone()
+        };
+
+        // String form, table form, Display, unit normalisation.
+        let amount = limit("min_remaining = \"0.50 usd\"").min_remaining.unwrap();
+        assert_eq!(
+            amount,
+            Amount {
+                value: 0.5,
+                unit: "usd".into(),
+            }
+        );
+        assert_eq!(amount.to_string(), "0.5 usd");
+        let amount = limit("min_remaining = { value = 500, unit = \"Coins\" }")
+            .min_remaining
+            .unwrap();
+        assert_eq!(
+            amount,
+            Amount {
+                value: 500.0,
+                unit: "coins".into(),
+            }
+        );
+
+        // measure parses lowercase and defaults to None (auto).
+        assert_eq!(limit("max_pct = 80").measure, None);
+        assert_eq!(
+            limit("max_pct = 80\nmeasure = \"pct\"").measure,
+            Some(Measure::Pct)
+        );
+
+        for bad in [
+            "\"0.50\"",    // no unit
+            "\"\"",        // empty
+            "\"-1 usd\"",  // negative
+            "\"nan usd\"", // non-finite
+            "{ value = -0.5, unit = \"usd\" }",
+            "{ value = 1, unit = \"\" }",
+            "{ value = 1, unit = \"usd\", extra = 2 }",
+        ] {
+            let text = format!("min_remaining = {bad}");
+            assert!(Config::parse(&text, path).is_err(), "{bad}");
+        }
+        let err = Config::parse(
+            "[arbiter.providers.p.windows.daily]\nmin_remaining = \"-1 usd\"\n",
+            path,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must not be negative"), "{err}");
     }
 }

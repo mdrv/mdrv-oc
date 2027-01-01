@@ -8,11 +8,13 @@
 //   spec ──credentials──▶ http ──▶ interpret ──▶ QuotaSnapshot ──▶ format
 //                                                      │
 //                                                      ├── `quota status --json`
-//                                                      └── the guard (warn/stop)
+//                                                      ├── the guard (warn/stop)
+//                                                      └── the arbiter (pick/switch)
 //
 // Adding a provider is adding a file under `quota.d/` — no Rust.
 // ===========================================================================
 
+pub mod arbiter;
 pub mod credential;
 pub mod format;
 pub mod guard;

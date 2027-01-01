@@ -37,6 +37,11 @@ pub const DEFAULT_RESUME: &str = "✅ {label} quota is back ({pct} used, resets 
 pub const DEFAULT_ROUTE: &str =
     "🔀 {label} quota is at {pct} — your model was switched to {target}. Continue the work there.";
 
+/// Sent when the arbiter switches a session to the model it picked.
+/// `{from}`, `{to}`, `{reason}` and `{schedule}` come from the arbiter, the
+/// rest from the snapshot of the provider the session is leaving.
+pub const DEFAULT_SWITCH: &str = "🔀 mdrv-oc arbiter: your model was switched from {from} to {to} ({reason}). Continue the work there.";
+
 /// Every placeholder a template may use.
 pub const PLACEHOLDERS: &[&str] = &[
     "label",
@@ -59,6 +64,10 @@ pub const PLACEHOLDERS: &[&str] = &[
     "error",
     "exhausted",
     "target",
+    "from",
+    "to",
+    "reason",
+    "schedule",
     "windows",
     "warnings",
 ];
@@ -450,6 +459,7 @@ mod tests {
             used_pct: pct,
             used: Some(1500.0),
             limit: Some(3000.0),
+            remaining: Some(1500.0),
             unit: Some("credits".into()),
             resets_at_ms,
             primary: true,
@@ -545,7 +555,7 @@ mod tests {
         }
         assert_eq!(
             validate("{label} {nope}").unwrap_err(),
-            "unknown placeholder {nope} (known: {label} {provider} {status} {mark} {plan} {pct} {bar} {used} {limit} {unit} {reset} {reset_in} {rate} {eta} {burn} {ago} {stale} {error} {exhausted} {target} {windows} {warnings})"
+            "unknown placeholder {nope} (known: {label} {provider} {status} {mark} {plan} {pct} {bar} {used} {limit} {unit} {reset} {reset_in} {rate} {eta} {burn} {ago} {stale} {error} {exhausted} {target} {from} {to} {reason} {schedule} {windows} {warnings})"
         );
         assert!(
             validate("{open").is_ok(),
@@ -613,6 +623,7 @@ mod tests {
             used_pct: 38.6,
             used: None,
             limit: None,
+            remaining: None,
             unit: None,
             resets_at_ms: None,
             primary: false,

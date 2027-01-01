@@ -1,0 +1,27 @@
+{
+	"version": 1,
+	"accounts": [
+		{
+			"id": "routerplus",
+			"label": "RouterPlus (laptop)",
+			"providerInstanceId": "claudeAgent_routerplus",
+			"windows": [
+				{
+					"id": "pass",
+					"kind": "other",
+					"label": "Pass, $5.80 left",
+					"usedPercent": 42,
+					"resetsAt": "2027-02-01T00:00:00.000Z"
+				},
+				{
+					"id": "pass-first-day",
+					"kind": "other",
+					"label": "Pass first day, $1.00 left",
+					"usedPercent": 80,
+					"resetsAt": "2027-01-02T00:00:00.000Z"
+				},
+				{ "id": "credit", "kind": "other", "label": "Credit, $25 left", "usedPercent": 50 }
+			]
+		}
+	]
+}

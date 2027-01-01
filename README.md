@@ -428,6 +428,31 @@ label = "Kiro"
   `--json`/`--pretty` print the snapshot contract (`schema`, `windows[]`,
   `level`, `fetched_at_ms`, …) that command plugins must print on stdout too.
 
+## Model arbiter
+
+While the quota guard only reacts when a provider runs low, the arbiter
+actively picks the best allowlisted model for the time of day and provider
+quota, patches it as the default for new OpenCode sessions, and moves running
+sessions onto it. See [docs/arbiter-design.md](docs/arbiter-design.md) for
+the full design and a complete example config.
+
+```console
+$ mdrv-oc arbiter pick --at "14:00"   # what the policy picks at 14:00
+zaleris/deepseek-v4.1-flash-1214
+$ mdrv-oc arbiter explain             # the decision, every candidate's verdict
+$ mdrv-oc arbiter status              # what the daemon has done
+$ mdrv-oc arbiter fail zaleris --minutes 10 --reason "upstream limit"
+$ mdrv-oc arbiter reset --restore-config
+```
+
+The daemon (already running for the scheduler) evaluates the policy every
+tick: holds a provider out once it crosses a limit (until the window recovers
+or restarts), marks one down on repeated upstream failures
+(`arbiter fail`, or the `arbiter-failures.jsonl` inbox a plugin can append
+to), respects manual `/model` choices for a configurable cooldown, and keeps
+subagents and sessions outside the allowlist alone. `arbiter reset
+--restore-config` puts the patched agents back to the model they had before.
+
 ## Safety
 
 OpenCode's DB runs in WAL mode. **Quit every running OpenCode process** before

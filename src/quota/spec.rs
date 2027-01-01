@@ -142,12 +142,14 @@ pub struct Window {
     pub limit: Option<String>,
     /// A "remaining" amount; when `used` is omitted it is derived as
     /// `limit - remaining` (and when `limit` is omitted, `used + remaining`).
+    /// A window that reports only a percentage and a `limit` derives both
+    /// `used` and this from the share.
     #[serde(default)]
     pub remaining: Option<String>,
     #[serde(default)]
     pub unit: Option<String>,
-    /// Display factor applied to `used` and `limit` (0.000001 turns
-    /// micro-coins into coins).
+    /// Display factor applied to `used`, `limit` and `remaining`
+    /// (0.000001 turns micro-coins into coins).
     #[serde(default)]
     pub scale: Option<f64>,
     #[serde(default)]
@@ -706,7 +708,7 @@ impl Spec {
         };
         let mut raw_used = raw(&window.used);
         let mut raw_limit = raw(&window.limit);
-        let raw_remaining = raw(&window.remaining);
+        let mut raw_remaining = raw(&window.remaining);
         // `remaining` derives the missing side of the pair: the common
         // "included / remaining" shape becomes used = limit - remaining.
         match (raw_used, raw_limit, raw_remaining) {
@@ -738,6 +740,18 @@ impl Spec {
                 })?
             }
         };
+        // A percentage plus a limit is enough: "94.4% of 37.5" says
+        // used = 35.4 and, from it, remaining = 2.1.
+        if raw_used.is_none()
+            && let Some(limit) = raw_limit
+        {
+            raw_used = Some(limit * used_pct / 100.0);
+        }
+        if raw_remaining.is_none()
+            && let (Some(limit), Some(used)) = (raw_limit, raw_used)
+        {
+            raw_remaining = Some((limit - used).max(0.0));
+        }
         let scale = window.scale.unwrap_or(1.0);
         let amount = |n: Option<f64>| n.map(|n| n * scale);
         let resets_at_ms = match &window.resets_at {
@@ -749,6 +763,7 @@ impl Spec {
             used_pct,
             used: amount(raw_used),
             limit: amount(raw_limit),
+            remaining: amount(raw_remaining),
             unit: window.unit.clone(),
             resets_at_ms,
             primary: window.primary,
@@ -908,6 +923,15 @@ impl Spec {
     /// The audit rows for one `[[windows]]` entry.
     fn audit_window(&self, body: &Value, window: &Window, rows: &mut Vec<AuditRow>) {
         let what = |part: &str| format!("window {}: {part}", window.name);
+        // Field paths are read relative to the window's `base` (see
+        // `read_window`), so audit them there: with a `where` filter the
+        // numbers live in the matched element, not the response root.
+        let lookup = |p: &str| -> Option<&Value> {
+            match &window.base {
+                Some(base) => path::select(body, base).and_then(|element| path::get(element, p)),
+                None => path::get(body, p),
+            }
+        };
         if let Some(base) = &window.base {
             let count = count_matches(body, base);
             rows.push(AuditRow {
@@ -924,7 +948,7 @@ impl Spec {
         let scale = window.scale.unwrap_or(1.0);
         match &window.used_pct {
             UsedPct::Path(p) => {
-                let found = path::get(body, p);
+                let found = lookup(p);
                 rows.push(number_row(
                     what("used_pct"),
                     p,
@@ -942,7 +966,7 @@ impl Spec {
                             note: format!("constant {value}"),
                         }),
                         Var::Path(p) => {
-                            let found = path::get(body, p);
+                            let found = lookup(p);
                             rows.push(number_row(
                                 what(&format!("var {name}")),
                                 p,
@@ -960,7 +984,7 @@ impl Spec {
             ("remaining", &window.remaining),
         ] {
             if let Some(p) = spec_path {
-                let found = path::get(body, p);
+                let found = lookup(p);
                 rows.push(number_row(
                     what(part),
                     p,
@@ -970,11 +994,7 @@ impl Spec {
             }
         }
         if window.used.is_none() && window.remaining.is_some() {
-            let number = |p: &Option<String>| {
-                p.as_deref()
-                    .and_then(|p| path::get(body, p))
-                    .and_then(path::number)
-            };
+            let number = |p: &Option<String>| p.as_deref().and_then(lookup).and_then(path::number);
             let (ok, note) = match (number(&window.limit), number(&window.remaining)) {
                 (Some(limit), Some(remaining)) => {
                     let used = (limit - remaining).max(0.0);
@@ -998,7 +1018,7 @@ impl Spec {
             });
         }
         if let Some(resets) = &window.resets_at {
-            let found = path::get(body, &resets.path);
+            let found = lookup(&resets.path);
             let (ok, note) = match found {
                 None => (
                     true,
@@ -1177,6 +1197,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ),
     ("zaleris", include_str!("builtins/zaleris.toml")),
     ("openkodo", include_str!("builtins/openkodo.toml")),
+    ("routerplus", include_str!("builtins/routerplus.toml")),
 ];
 
 pub fn load_builtins() -> Result<Vec<Spec>> {
@@ -1201,6 +1222,7 @@ mod tests {
     const OPENKODO_USAGE: &str = include_str!("fixtures/openkodo.usage.json");
     /// The live answer for a fresh Lite Annual plan, 2026-12-31.
     const OPENKODO_LITE: &str = include_str!("fixtures/openkodo.lite.json");
+    const ROUTERPLUS_USAGE: &str = include_str!("fixtures/routerplus.usage.json");
 
     fn builtin(id: &str) -> Spec {
         load_builtins()
@@ -1214,7 +1236,10 @@ mod tests {
     fn all_builtins_parse() {
         let specs = load_builtins().unwrap();
         let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["zai-coding-plan", "zaleris", "openkodo"]);
+        assert_eq!(
+            ids,
+            ["zai-coding-plan", "zaleris", "openkodo", "routerplus"]
+        );
     }
 
     #[test]
@@ -1231,6 +1256,7 @@ mod tests {
                 used_pct: 7.0,
                 used: None,
                 limit: None,
+                remaining: None,
                 unit: None,
                 resets_at_ms: Some(1_798_616_886_541),
                 primary: true,
@@ -1363,13 +1389,27 @@ mod tests {
         assert!(!parsed.exhausted);
         let names: Vec<&str> = parsed.windows.iter().map(|w| w.name.as_str()).collect();
         assert_eq!(names, ["5h", "7d", "monthly"]);
-        // $4 per 5 hours, $10 per week, from the micro-credit fields
+        // $4 per 5 hours, $10 per week, from the micro-credit fields; the
+        // windows report a percentage and a limit, so `used` and
+        // `remaining` derive from the share.
         let w = &parsed.windows[0];
-        assert_eq!((w.used, w.limit), (Some(0.0), Some(4.0)));
-        assert_eq!(&parsed.windows[1].limit, &Some(10.0));
+        assert_eq!(
+            (w.used, w.limit, w.remaining),
+            (Some(0.0), Some(4.0), Some(4.0))
+        );
+        let seven = &parsed.windows[1];
+        assert_eq!(
+            (seven.used, seven.limit, seven.remaining),
+            (Some(0.0), Some(10.0), Some(10.0))
+        );
         // Monthly: $40 included, $40 remaining -> used derived as $0.
         let monthly = &parsed.windows[2];
-        assert_eq!((monthly.used, monthly.limit), (Some(0.0), Some(40.0)));
+        assert_eq!(
+            (monthly.used, monthly.limit, monthly.remaining),
+            (Some(0.0), Some(40.0), Some(40.0))
+        );
+        let units: Vec<Option<&str>> = parsed.windows.iter().map(|w| w.unit.as_deref()).collect();
+        assert_eq!(units, [Some("usd"); 3]);
         // 2026-12-31T14:45:57Z and 2027-01-07T09:45:57Z; the monthly
         // window carries no reset — the API's period_end is the annual
         // term end, not the monthly one.
@@ -1400,6 +1440,25 @@ mod tests {
                 ("monthly", 19.3, None, false),
             ]
         );
+        // Absolute values: the 5h/7d windows report a percentage and a
+        // per-window limit, so `used` and `remaining` derive from the
+        // share; monthly reads the plan allowance directly.
+        type Amount = Option<f64>;
+        let amounts: Vec<(&str, Amount, Amount, Amount)> = parsed
+            .windows
+            .iter()
+            .map(|w| (w.name.as_str(), w.used, w.limit, w.remaining))
+            .collect();
+        assert_eq!(
+            amounts,
+            [
+                ("5h", Some(35.4), Some(37.5), Some(2.1)),
+                ("7d", Some(28.95), Some(75.0), Some(46.05)),
+                ("monthly", Some(48.268811), Some(250.0), Some(201.731189)),
+            ]
+        );
+        let units: Vec<Option<&str>> = parsed.windows.iter().map(|w| w.unit.as_deref()).collect();
+        assert_eq!(units, [Some("usd"); 3]);
         let failed = spec
             .interpret(402, "{\"error\":\"credit exhausted\"}")
             .unwrap_err();
@@ -1446,6 +1505,65 @@ mod tests {
                 .to_string()
                 .contains("remaining needs limit")
         );
+    }
+
+    #[test]
+    fn a_percentage_and_a_limit_derive_used_and_remaining() {
+        let base = "id = \"x\"\nlabel = \"X\"\n[request]\nurl = \"https://x\"\n[[windows]]\nname = \"m\"\nused_pct = \"p\"\n";
+        // Only a percentage and a limit: used is limit × pct / 100 and
+        // remaining is what is left, both through the same scale.
+        let spec = Spec::parse(
+            &format!("{base}limit = \"lim\"\nscale = 0.000001\nunit = \"usd\"\n"),
+            "ok",
+        )
+        .unwrap();
+        let body = json!({ "p": 94.4, "lim": 37_500_000 });
+        let w = &spec.interpret(200, &body.to_string()).unwrap().windows[0];
+        assert_eq!(
+            (w.used_pct, w.used, w.limit, w.remaining, w.unit.as_deref()),
+            (94.4, Some(35.4), Some(37.5), Some(2.1), Some("usd"))
+        );
+
+        // A reported `remaining` wins: used derives from limit - remaining
+        // and the percentage does not touch the absolute values.
+        let spec = Spec::parse(
+            &format!("{base}limit = \"lim\"\nremaining = \"rem\"\n"),
+            "ok",
+        )
+        .unwrap();
+        let body = json!({ "p": 25.0, "lim": 40.0, "rem": 30.0 });
+        let w = &spec.interpret(200, &body.to_string()).unwrap().windows[0];
+        assert_eq!(
+            (w.used_pct, w.used, w.limit, w.remaining),
+            (25.0, Some(10.0), Some(40.0), Some(30.0))
+        );
+    }
+
+    #[test]
+    fn routerplus_reads_pass_and_credit_windows() {
+        let spec = builtin("routerplus");
+        let parsed = spec.interpret(200, ROUTERPLUS_USAGE).unwrap();
+        assert_eq!(parsed.warnings, Vec::<String>::new());
+        let rows: Vec<(&str, f64, Option<i64>, bool)> = parsed
+            .windows
+            .iter()
+            .map(|w| (w.name.as_str(), w.used_pct, w.resets_at_ms, w.primary))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("pass", 42.0, Some(1_801_440_000_000), true), // 2027-02-01T00:00:00Z
+                ("pass-first-day", 80.0, Some(1_798_848_000_000), false), // 2027-01-02T00:00:00Z
+                ("credit", 50.0, None, false),
+            ]
+        );
+
+        // Every declared path sees data in the official response shape;
+        // with a `base` the audit rows must look inside the matched
+        // element, not the response root.
+        let body: Value = serde_json::from_str(ROUTERPLUS_USAGE).unwrap();
+        let audit = spec.audit(&body, 200);
+        assert!(audit.iter().all(|r| r.ok), "audit rows: {audit:?}");
     }
 
     #[test]

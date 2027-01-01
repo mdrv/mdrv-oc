@@ -1,0 +1,48 @@
+# RouterPlus quota plugin. Verified against the official
+# `/v1/usage/t3code` shape: one or more `accounts`, each with `windows`
+# picked by id. Every window reports `usedPercent` only — there are no
+# absolute fields, so `used`/`remaining` derive from the share and the
+# account's plan allowance (`limit`), when one is declared.
+#
+# TOML rule: every plain key comes before the first [table] header.
+id = "routerplus"
+label = "RouterPlus"
+interval_secs = 60
+
+[request]
+url = "https://api.routerplus.com/v1/usage/t3code"
+timeout_secs = 20
+
+[auth]
+header = "Authorization"
+format = "Bearer {key}"
+
+# A personal key serves a single account, so the windows read the first
+# element of `accounts`.
+[[credentials]]
+opencode = "routerplus"
+
+[[credentials]]
+env = "TM_API_KEY"
+
+# The pass subscription fills first; it drives the one-line badge and the
+# guard. It resets on the billing day.
+[[windows]]
+name = "pass"
+base = { path = "accounts.0.windows", where = { id = "pass" } }
+used_pct = "usedPercent"
+resets_at = { path = "resetsAt", unit = "iso8601" }
+primary = true
+
+# The first-day slice of the same pass — how much of day one is spent.
+[[windows]]
+name = "pass-first-day"
+base = { path = "accounts.0.windows", where = { id = "pass-first-day" } }
+used_pct = "usedPercent"
+resets_at = { path = "resetsAt", unit = "iso8601" }
+
+# Credit packs carry no reset at all — they just drain.
+[[windows]]
+name = "credit"
+base = { path = "accounts.0.windows", where = { id = "credit" } }
+used_pct = "usedPercent"

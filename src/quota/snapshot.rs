@@ -78,6 +78,10 @@ pub struct WindowStat {
     pub used: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<f64>,
+    /// What is left of the window, in the same unit; derived from the
+    /// percentage and the limit when the source does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -460,6 +464,7 @@ mod tests {
             used_pct: pct,
             used: None,
             limit: None,
+            remaining: None,
             unit: None,
             resets_at_ms: Some(1_798_675_200_000),
             primary,
@@ -572,6 +577,7 @@ mod tests {
             used_pct: 21.43,
             used: Some(1500.0),
             limit: Some(6000.0),
+            remaining: Some(4500.0),
             unit: Some("coins".into()),
             resets_at_ms: Some(1_798_675_200_000),
             primary: true,
@@ -618,6 +624,7 @@ mod tests {
             used_pct: pct,
             used: None,
             limit: None,
+            remaining: None,
             unit: None,
             resets_at_ms,
             primary: true,

@@ -252,7 +252,7 @@ pub fn opencode_config_path() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn load_opencode_config() -> Option<Value> {
+pub(crate) fn load_opencode_config() -> Option<Value> {
     let path = opencode_config_path()?;
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&strip_jsonc(&text)).ok()

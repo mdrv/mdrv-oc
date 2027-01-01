@@ -17,6 +17,7 @@
 //                            `opencode-sessions`, absorbed)
 //   prompt()/switch_agent()/switch_model() — delivery (the old
 //                            `opencode-prompt`, absorbed)
+//   set_agent_models()     — PATCH the global config (agents.<id>.model)
 //
 // Endpoint paths verified against opencode v2.2.5
 // (packages/protocol/src/groups/{session,project}.ts).
@@ -24,6 +25,7 @@
 
 use crate::error::{Error, Result};
 use crate::schedule::ModelRef;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Where to send requests: a base URL plus the Basic-auth password (the
@@ -333,6 +335,35 @@ pub fn interrupt(ep: &Endpoint, session_id: &str) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Config API (default models for new sessions)
+// ---------------------------------------------------------------------------
+
+/// `PATCH /api/experimental/config` — set `agents.<id>.model` for each
+/// `(agent, Some("provider/model"))` pair, e.g. `build` and `plan`; `None`
+/// sends `"model": null`, which takes the agent back to inheriting
+/// OpenCode's default model (the key is dropped from the config file). Shape
+/// verified live against opencode v2.6.7 and its published OpenAPI
+/// (`experimental.config.update`): the body is `Config.Patch` (which forbids
+/// unknown properties), `agents` maps an agent id to `{ "model": … }` —
+/// `model` being the plain `Config.ModelShort` string, not an object — and
+/// success is 204. The server rewrites its global config document, so the
+/// file comes back reformatted (comments kept).
+pub fn set_agent_models(ep: &Endpoint, models: &BTreeMap<String, Option<String>>) -> Result<()> {
+    let mut agents = serde_json::Map::new();
+    for (agent, model) in models {
+        agents.insert(agent.clone(), serde_json::json!({ "model": model }));
+    }
+    request_json(
+        ep,
+        "PATCH",
+        "/api/experimental/config",
+        Some(&serde_json::json!({ "agents": agents })),
+        None,
+    )?;
+    Ok(())
+}
+
 /// `GET /api/…` on the default server, resolved the way the session commands
 /// do. Returns the envelope's `data` member when there is one, else the body.
 pub(crate) fn get_data(path: &str) -> Result<serde_json::Value> {
@@ -379,7 +410,12 @@ fn request_json(
             r.call()
         }
         _ => {
-            let mut r = agent.post(&url);
+            // PATCH shares POST's with-body shape; only the verb differs.
+            let mut r = if method == "PATCH" {
+                agent.patch(&url)
+            } else {
+                agent.post(&url)
+            };
             if let Some(a) = &auth {
                 r = r.header("Authorization", a.as_str());
             }
@@ -513,5 +549,79 @@ mod tests {
             password: None,
         };
         assert!(ep.auth_header().is_none());
+    }
+
+    #[test]
+    fn set_agent_models_patches_agent_models() {
+        let mock = crate::testutil::MockServer::with_routes(
+            vec![(
+                "PATCH /api/experimental/config".to_owned(),
+                "200 OK".to_owned(),
+                "{}".to_owned(),
+            )],
+            &[],
+        );
+        let ep = Endpoint {
+            base: mock.url(""),
+            password: None,
+        };
+        let models = BTreeMap::from([
+            (
+                "build".to_owned(),
+                Some("zai-coding-sleev/glm-5.3".to_owned()),
+            ),
+            (
+                "plan".to_owned(),
+                Some("zai-coding-plan/glm-5.3".to_owned()),
+            ),
+        ]);
+        set_agent_models(&ep, &models).unwrap();
+
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1, "exactly one request recorded");
+        // The mock lowercases everything it records, request line included.
+        let first = reqs[0].lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("patch /api/experimental/config "),
+            "wrong request line: {first}"
+        );
+        // Body carries both agent ids and their `provider/model` strings,
+        // under the single `agents` envelope.
+        assert!(reqs[0].contains("\"agents\""));
+        assert!(reqs[0].contains("\"build\""));
+        assert!(reqs[0].contains("\"plan\""));
+        assert!(reqs[0].contains("\"model\":\"zai-coding-sleev/glm-5.3\""));
+        assert!(reqs[0].contains("\"model\":\"zai-coding-plan/glm-5.3\""));
+    }
+
+    /// Restoring: a model goes back verbatim, an agent that had none gets
+    /// the explicit `null` that drops the override — in one request.
+    #[test]
+    fn set_agent_models_sends_null_for_an_agent_without_a_model() {
+        let mock = crate::testutil::MockServer::with_routes(
+            vec![(
+                "PATCH /api/experimental/config".to_owned(),
+                "204 No Content".to_owned(),
+                String::new(),
+            )],
+            &[],
+        );
+        let ep = Endpoint {
+            base: mock.url(""),
+            password: None,
+        };
+        let models = BTreeMap::from([
+            (
+                "build".to_owned(),
+                Some("zai-coding-sleev/glm-5.4".to_owned()),
+            ),
+            ("plan".to_owned(), None),
+        ]);
+        set_agent_models(&ep, &models).unwrap();
+
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].contains("\"model\":\"zai-coding-sleev/glm-5.4\""));
+        assert!(reqs[0].contains("\"model\":null"));
     }
 }

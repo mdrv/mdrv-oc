@@ -18,13 +18,14 @@ use clap::{Parser, Subcommand};
 use mdrv_oc as oc;
 
 use crate::commands::{
-    EditArgs, Output, PromptArgs, cmd_config_edit, cmd_config_get, cmd_config_path, cmd_config_set,
-    cmd_config_unset, cmd_daemon, cmd_daemon_status, cmd_project_list, cmd_project_show,
-    cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list, cmd_quota_check, cmd_quota_doctor,
-    cmd_quota_history, cmd_quota_list, cmd_quota_spec_new, cmd_quota_status, cmd_quota_test,
-    cmd_quota_watch, cmd_session_export, cmd_session_import, cmd_session_inspect, cmd_session_list,
-    cmd_session_list_server, cmd_session_move, cmd_session_prompt, cmd_session_show,
-    cmd_session_sync, cmd_tui, cmd_tui_extract, first_line, open_db,
+    EditArgs, Output, PromptArgs, cmd_arbiter_explain, cmd_arbiter_fail, cmd_arbiter_pick,
+    cmd_arbiter_reset, cmd_arbiter_status, cmd_config_edit, cmd_config_get, cmd_config_path,
+    cmd_config_set, cmd_config_unset, cmd_daemon, cmd_daemon_status, cmd_project_list,
+    cmd_project_show, cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list, cmd_quota_check,
+    cmd_quota_doctor, cmd_quota_history, cmd_quota_list, cmd_quota_spec_new, cmd_quota_status,
+    cmd_quota_test, cmd_quota_watch, cmd_session_export, cmd_session_import, cmd_session_inspect,
+    cmd_session_list, cmd_session_list_server, cmd_session_move, cmd_session_prompt,
+    cmd_session_show, cmd_session_sync, cmd_tui, cmd_tui_extract, first_line, open_db,
 };
 
 // ---------------------------------------------------------------------------
@@ -82,6 +83,12 @@ pub enum Command {
     Quota {
         #[command(subcommand)]
         action: QuotaCommand,
+    },
+
+    /// Pick and switch models by time of day and provider quota.
+    Arbiter {
+        #[command(subcommand)]
+        action: ArbiterCommand,
     },
 
     /// Read or edit mdrv-oc's own TOML configuration.
@@ -464,6 +471,63 @@ pub enum PromptCommand {
 pub enum DaemonCommand {
     /// Whether the daemon is running, what its queue holds, what the guard did.
     Status,
+}
+
+/// `mdrv-oc arbiter <subcommand>`.
+#[derive(Subcommand, Debug)]
+pub enum ArbiterCommand {
+    /// Evaluate the policy now and print the model it picks.
+    ///
+    /// Exit code: 0 a model was picked, 5 nothing qualifies.
+    Pick {
+        /// Evaluate at another time ("13:00", "2027-01-04 13:00", "in 2h").
+        /// A dry run of the schedule: the daemon's held-out state is not
+        /// applied.
+        #[arg(long, value_name = "WHEN")]
+        at: Option<String>,
+    },
+
+    /// The same decision with every candidate's verdict and reasons.
+    Explain {
+        /// Evaluate at another time, as with `pick --at`.
+        #[arg(long, value_name = "WHEN")]
+        at: Option<String>,
+    },
+
+    /// What the daemon is doing: the pick, the defaults patched for new
+    /// sessions, sessions moved or left alone, providers held out.
+    Status,
+
+    /// Forget what the arbiter remembers.
+    Reset {
+        /// Only this session's history (by id); default: everything.
+        session: Option<String>,
+
+        /// Also return the agents' default model to what it was before the
+        /// arbiter patched it.
+        #[arg(long)]
+        restore_config: bool,
+    },
+
+    /// Take a provider out when its calls fail — the moment retries start
+    /// failing, before any usage endpoint can say so. Sessions on it are
+    /// moved off and the pick skips it until the mark expires.
+    Fail {
+        /// The provider as configured under [arbiter.providers].
+        provider: String,
+
+        /// Keep it out this many minutes (default 10).
+        #[arg(long, value_name = "MINUTES")]
+        minutes: Option<i64>,
+
+        /// Why, recorded in the log and shown in `status`.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+
+        /// Put it back in ahead of the mark.
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 /// When `--color` should paint. `auto` follows the terminal and $NO_COLOR.
@@ -878,6 +942,31 @@ pub fn run(cli: Cli) -> Result<()> {
             // Baked at compile time so the spec always matches this binary.
             print!("{}", include_str!("../specs/mdrv-oc.yaml"));
         }
+        Command::Arbiter { action } => match action {
+            ArbiterCommand::Pick { at } => {
+                let code = cmd_arbiter_pick(at.as_deref(), output)?;
+                exit_with(code);
+            }
+            ArbiterCommand::Explain { at } => {
+                let code = cmd_arbiter_explain(at.as_deref(), output)?;
+                exit_with(code);
+            }
+            ArbiterCommand::Status => cmd_arbiter_status(output)?,
+            ArbiterCommand::Reset {
+                session,
+                restore_config,
+            } => {
+                cmd_arbiter_reset(session.as_deref(), restore_config, output)?;
+            }
+            ArbiterCommand::Fail {
+                provider,
+                minutes,
+                reason,
+                clear,
+            } => {
+                cmd_arbiter_fail(&provider, minutes, reason.as_deref(), clear, output)?;
+            }
+        },
         Command::Quota { action } => match action {
             QuotaCommand::Check {
                 providers,

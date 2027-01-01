@@ -1,0 +1,798 @@
+// ---------------------------------------------------------------------------
+// commands/arbiter.rs — the `mdrv-oc arbiter` family: what the policy picks
+// (`pick`), why (`explain`), what the daemon is doing about it (`status`),
+// and forgetting what it remembers (`reset`).
+//
+// `pick` and `explain` only read: the daemon is what moves sessions and
+// patches the agents' default model. With `--at` they are pure policy —
+// the daemon's held-out state is left out, since that records what happened
+// rather than what the schedule says.
+//
+// Exit code as with `quota`: 0 a model was picked, 5 nothing qualifies.
+// ---------------------------------------------------------------------------
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use anyhow::Result;
+
+use mdrv_oc::config::Config;
+use mdrv_oc::quota::arbiter::enforce::{self, State};
+use mdrv_oc::quota::arbiter::{Candidate, Clock, Decision, Held, Pick, WindowView, evaluate};
+use mdrv_oc::quota::format::{fmt_amount, fmt_pct};
+use mdrv_oc::quota::snapshot::QuotaSnapshot;
+use mdrv_oc::schedule;
+
+use super::Output;
+
+// ---------------------------------------------------------------------------
+// pick / explain
+// ---------------------------------------------------------------------------
+
+/// `arbiter pick [--at WHEN]` — the model the policy picks, as
+/// `provider/model` on one line (the decision as JSON).
+pub(crate) fn cmd_arbiter_pick(at: Option<&str>, out: Output) -> Result<i32> {
+    let cfg = Config::load()?;
+    let (clock, snapshots, held) = look(&cfg, at)?;
+    let decision = evaluate(&cfg.arbiter, &clock, &snapshots, &held);
+    out.emit(&decision, || {
+        println!(
+            "{}",
+            decision
+                .pick
+                .as_ref()
+                .map(Pick::model_ref)
+                .unwrap_or_else(|| "none".to_owned())
+        );
+    });
+    Ok(if decision.pick.is_some() { 0 } else { 5 })
+}
+
+/// `arbiter explain [--at WHEN]` — the same decision, with every
+/// candidate's verdict and reasons.
+pub(crate) fn cmd_arbiter_explain(at: Option<&str>, out: Output) -> Result<i32> {
+    let cfg = Config::load()?;
+    let (clock, snapshots, held) = look(&cfg, at)?;
+    let decision = evaluate(&cfg.arbiter, &clock, &snapshots, &held);
+    out.emit(&decision, || print!("{}", explain_text(&decision, &clock)));
+    Ok(if decision.pick.is_some() { 0 } else { 5 })
+}
+
+/// The clock, the readings and the held-out set a decision is made from.
+/// Refreshes what is due first; at another time than now, the held-out set
+/// is empty — a dry run of the schedule alone.
+fn look(
+    cfg: &Config,
+    at: Option<&str>,
+) -> Result<(Clock, Vec<QuotaSnapshot>, BTreeMap<String, Held>)> {
+    let snapshots = enforce::refresh(cfg)?;
+    if let Some(text) = at {
+        let at_ms = schedule::parse_due(Some(text), None, &jiff::ZonedDateTime::now())?;
+        let mut clock = Clock::at(&cfg.arbiter, at_ms)?;
+        // The readings are today's; only the schedule is read at `at`.
+        clock.reading_now_ms = schedule::now_ms();
+        return Ok((clock, snapshots, BTreeMap::new()));
+    }
+    let held = State::load()?.held;
+    Ok((Clock::now(&cfg.arbiter)?, snapshots, held))
+}
+
+/// `arbiter explain` in text: the time and schedule, the order, the pick,
+/// then every candidate with its reasons and windows.
+pub(crate) fn explain_text(d: &Decision, clock: &Clock) -> String {
+    let mut out = String::new();
+    let entry = match (&d.schedule, &d.window) {
+        (Some(name), Some(window)) => format!("{name} ({window})"),
+        (Some(name), None) => name.clone(),
+        _ => "none covers this time".to_owned(),
+    };
+    let _ = writeln!(
+        out,
+        "{} {}  schedule: {}",
+        short_time(&d.local_time),
+        d.timezone,
+        entry
+    );
+    let _ = writeln!(out, "order: {}", d.order.join(" → "));
+    let _ = writeln!(
+        out,
+        "pick:  {}",
+        d.pick
+            .as_ref()
+            .map(Pick::model_ref)
+            .unwrap_or_else(|| "none".to_owned())
+    );
+    // In the order tried; providers the entry leaves out come last.
+    let mut tried: Vec<&Candidate> = d.candidates.iter().collect();
+    tried.sort_by_key(|c| c.rank.unwrap_or(usize::MAX));
+    for candidate in tried {
+        out.push('\n');
+        let _ = write!(out, "{}", candidate_block(candidate, d, clock));
+    }
+    out
+}
+
+/// Where a candidate stands: the one chosen, or how far down the order it
+/// is — `None` when it is not a target at all.
+fn standing(c: &Candidate, d: &Decision) -> Option<String> {
+    if d.pick.as_ref().is_some_and(|p| p.provider == c.provider) {
+        return Some("pick".to_owned());
+    }
+    if !c.eligible {
+        return None;
+    }
+    let ahead = d
+        .candidates
+        .iter()
+        .filter(|other| other.eligible && other.rank < c.rank)
+        .count();
+    Some(format!("{} choice", ordinal(ahead + 1)))
+}
+
+/// `1st`, `2nd`, `3rd`, `4th` …
+fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (1, 11) | (2, 12) | (3, 13) | (0, _) | (4.., _) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        _ => "rd",
+    };
+    format!("{n}{suffix}")
+}
+
+/// One candidate: its verdict, what a switch targets, why, and its windows.
+fn candidate_block(c: &Candidate, d: &Decision, clock: &Clock) -> String {
+    let mut tags = vec![format!("{:?}", c.health).to_lowercase()];
+    tags.extend(standing(c, d));
+    if c.held {
+        tags.push("held out".to_owned());
+    }
+    if c.short {
+        tags.push("about to run dry".to_owned());
+    }
+    let mut out = format!("{} — {}\n", c.provider, tags.join(", "));
+    if let Some(model) = &c.model {
+        let _ = writeln!(out, "  target {}/{}", c.switch_provider, model);
+    }
+    for reason in &c.reasons {
+        let _ = writeln!(out, "  {reason}");
+    }
+    for window in &c.windows {
+        let _ = writeln!(out, "  {}", window_line(window, clock));
+        for note in &window.notes {
+            let _ = writeln!(out, "    · {note}");
+        }
+    }
+    out
+}
+
+/// `daily    62.5% used · 37.5 coins left · max 95.0% · resets in 3h 20m`
+fn window_line(w: &WindowView, clock: &Clock) -> String {
+    let mut parts = vec![format!("{:<8} {} used", w.name, fmt_pct(w.used_pct))];
+    if let Some(left) = w.remaining {
+        parts.push(format!(
+            "{} left",
+            with_unit(left, w.unit.as_deref().unwrap_or(""))
+        ));
+    }
+    if let Some(max) = w.max_pct {
+        parts.push(format!("max {}", fmt_pct(max)));
+    }
+    if let Some(min) = &w.min_remaining {
+        parts.push(format!("min {min}"));
+    }
+    if let Some(ms) = w.resets_at_ms {
+        parts.push(format!("resets {}", until(ms, clock)));
+    }
+    parts.join(" · ")
+}
+
+fn with_unit(value: f64, unit: &str) -> String {
+    if unit.is_empty() {
+        fmt_amount(value)
+    } else {
+        format!("{} {}", fmt_amount(value), unit)
+    }
+}
+
+/// When `ms` comes relative to the clock: `now`, `in 25 min`, `in 3h 20m`,
+/// or the date and time in the clock's zone when it is more than two days
+/// off.
+fn until(ms: i64, clock: &Clock) -> String {
+    let now = clock.reading_now_ms;
+    let minutes = (ms - now) / 60_000;
+    match minutes {
+        i64::MIN..=0 => "now".to_owned(),
+        1..=59 => format!("in {minutes} min"),
+        60..=2879 => format!("in {}h {:02}m", minutes / 60, minutes % 60),
+        _ => clock.stamp(ms).unwrap_or_default(),
+    }
+}
+
+/// `2027-01-01T23:05:00+07:00[Asia/Jakarta]` → `2027-01-01 23:05 +07:00`;
+/// anything that is not an RFC 9557 timestamp is returned as it is.
+fn short_time(iso: &str) -> String {
+    let bytes = iso.as_bytes();
+    if bytes.len() >= 25
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && let offset = &iso[19..25]
+        && (offset.starts_with('+') || offset.starts_with('-'))
+    {
+        return format!("{} {offset}", iso[..16].replace('T', " "));
+    }
+    iso.to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------
+
+/// `arbiter status` — the pick right now, the defaults patched for new
+/// sessions, the sessions the arbiter has moved or is leaving alone, the
+/// providers held out, and its latest log lines.
+pub(crate) fn cmd_arbiter_status(out: Output) -> Result<()> {
+    let cfg = Config::load()?;
+    let state = State::load()?;
+    let (clock, snapshots, _) = look(&cfg, None)?;
+    let decision = evaluate(&cfg.arbiter, &clock, &snapshots, &state.held);
+    let log = enforce::read_log(5);
+
+    out.emit(&status_json(&cfg, &state, &decision, &log), || {
+        print!("{}", status_text(&cfg, &clock, &state, &decision, &log))
+    });
+    Ok(())
+}
+
+fn status_json(
+    cfg: &Config,
+    state: &State,
+    decision: &Decision,
+    log: &[(String, String, String, String)],
+) -> serde_json::Value {
+    let sessions: Vec<serde_json::Value> = state
+        .sessions
+        .iter()
+        .map(|(id, s)| {
+            serde_json::json!({
+                "id": id,
+                "model": s.seen,
+                "applied": s.applied,
+                "applied_at_ms": s.applied_at_ms,
+                "manual_until_ms": s.manual_until_ms,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "enabled": cfg.arbiter.enabled,
+        "decision": decision,
+        "defaults": {
+            "agents": cfg.arbiter.agents,
+            "patched": state.patched,
+            "error": state.patch_error,
+            "restore": state.restore,
+        },
+        "sessions": sessions,
+        "held": state.held,
+        "down": state.down,
+        "last_tick": state.last,
+        "log": log.iter().map(|(time, action, session, detail)| serde_json::json!({
+            "time": time,
+            "action": action,
+            "session": session,
+            "detail": detail,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub(crate) fn status_text(
+    cfg: &Config,
+    clock: &Clock,
+    state: &State,
+    d: &Decision,
+    log: &[(String, String, String, String)],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "arbiter: {}  ({})",
+        if cfg.arbiter.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        d.timezone
+    );
+    let entry = match (&d.schedule, &d.window) {
+        (Some(name), Some(window)) => format!("{name} ({window})"),
+        (Some(name), None) => name.clone(),
+        _ => "none covers this time".to_owned(),
+    };
+    let _ = writeln!(
+        out,
+        "policy:   {}  schedule: {}  pick: {}",
+        clock.stamp(d.at_ms).unwrap_or_default(),
+        entry,
+        d.pick
+            .as_ref()
+            .map(Pick::model_ref)
+            .unwrap_or_else(|| "none".to_owned())
+    );
+    for candidate in &d.candidates {
+        let line = format!(
+            "  {:<16} {:<8}",
+            candidate.provider,
+            format!("{:?}", candidate.health).to_lowercase()
+        );
+        let mut notes: Vec<String> = Vec::new();
+        notes.extend(standing(candidate, d));
+        if candidate.held {
+            notes.push("held out".to_owned());
+        }
+        if candidate.short {
+            notes.push("about to run dry".to_owned());
+        }
+        notes.extend(candidate.reasons.iter().cloned());
+        let _ = writeln!(out, "{line} {}", notes.join(" · "));
+    }
+
+    let _ = write!(out, "defaults: ");
+    match (&state.patched, &state.patch_error) {
+        (Some(patched), _) => {
+            let models: Vec<String> = patched
+                .models
+                .iter()
+                .map(|(agent, model)| {
+                    // The arbiter moves agents between providers, not
+                    // between a provider's models: what it left alone is
+                    // the user's choice there.
+                    let kept = model != &patched.pick;
+                    if kept {
+                        format!("{agent} → {model} (its own)")
+                    } else {
+                        format!("{agent} → {model}")
+                    }
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                "{}  (patched {})",
+                models.join(", "),
+                clock.stamp(patched.at_ms).unwrap_or_default()
+            );
+        }
+        (None, Some(failed)) => {
+            let _ = writeln!(
+                out,
+                "{} → {}  (patching failed: {})",
+                cfg.arbiter.agents.join(", "),
+                failed.model,
+                failed.error
+            );
+        }
+        (None, None) => {
+            out.push_str(&format!(
+                "{} — not patched\n",
+                cfg.arbiter.agents.join(", ")
+            ));
+        }
+    }
+    if !state.restore.is_empty() {
+        let back: Vec<String> = state
+            .restore
+            .iter()
+            .map(|(agent, model)| match model {
+                Some(model) => format!("{agent} → {model}"),
+                None => format!("{agent} → OpenCode's default"),
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "  reset --restore-config puts back: {}",
+            back.join(", ")
+        );
+    }
+
+    if state.held.is_empty() {
+        out.push_str("held out: none\n");
+    } else {
+        out.push_str("held out:\n");
+        for (provider, held) in &state.held {
+            let windows: Vec<&str> = held.windows.iter().map(|w| w.name.as_str()).collect();
+            let _ = writeln!(
+                out,
+                "  {provider}  since {}  ({})",
+                clock.stamp(held.since_ms).unwrap_or_default(),
+                windows.join(", ")
+            );
+        }
+    }
+
+    if state.down.is_empty() {
+        out.push_str("down: none\n");
+    } else {
+        out.push_str("down:\n");
+        for (provider, d) in &state.down {
+            let _ = writeln!(
+                out,
+                "  {provider}  until {}  {}",
+                clock.stamp(d.until_ms).unwrap_or_default(),
+                d.reason
+            );
+        }
+    }
+
+    if state.sessions.is_empty() {
+        out.push_str("sessions: none tracked\n");
+    } else {
+        out.push_str("sessions:\n");
+        for (id, s) in &state.sessions {
+            let _ = writeln!(out, "  {}", session_line(id, s, clock));
+        }
+    }
+
+    if log.is_empty() {
+        out.push_str("recent: nothing logged yet\n");
+    } else {
+        let _ = writeln!(out, "recent (last {}):", log.len());
+        for (time, action, session, detail) in log {
+            let _ = writeln!(out, "  {time}  {action:<8} {session}  {detail}");
+        }
+    }
+    out
+}
+
+/// What the arbiter remembers about one session, on one line.
+fn session_line(id: &str, s: &enforce::SessionState, clock: &Clock) -> String {
+    let mut line = format!("{id}  {}", s.seen.as_deref().unwrap_or("?"));
+    match (&s.applied, s.applied_at_ms) {
+        // Still on the model it was switched to.
+        (Some(applied), Some(at)) if s.seen.as_deref() == Some(applied) => {
+            let _ = write!(
+                line,
+                "  (switched here {})",
+                clock.stamp(at).unwrap_or_default()
+            );
+        }
+        // Due to move, but has not yet: manual override, minimum stay, or
+        // a failed switch.
+        _ => {}
+    }
+    if let Some(until) = s.manual_until_ms.filter(|until| *until > clock.at_ms) {
+        let _ = write!(
+            line,
+            "  (manual until {})",
+            clock.stamp(until).unwrap_or_default()
+        );
+    }
+    if let Some(e) = &s.error {
+        let _ = write!(line, "  (switch failed: {})", e.error);
+    }
+    line
+}
+
+// ---------------------------------------------------------------------------
+// reset
+// ---------------------------------------------------------------------------
+
+/// `arbiter reset [SESSION] [--restore-config]` — forget what the arbiter
+/// remembers: one session's history, or everything.
+pub(crate) fn cmd_arbiter_reset(
+    session: Option<&str>,
+    restore_config: bool,
+    out: Output,
+) -> Result<()> {
+    let cfg = Config::load()?;
+    let report = enforce::reset(&cfg, session, restore_config)?;
+    out.emit(
+        &serde_json::json!({
+            "sessions_cleared": report.sessions_cleared,
+            "restored": report.restored,
+            "put_back": report.put_back,
+        }),
+        || {
+            match session {
+                Some(id) if report.sessions_cleared == 0 => {
+                    println!("arbiter: nothing remembered for session {id}")
+                }
+                Some(id) => println!("arbiter: forgot session {id}"),
+                None => println!(
+                    "arbiter: forgot {} sessions' history",
+                    report.sessions_cleared
+                ),
+            }
+            if report.restored {
+                let agents: Vec<&str> = report.put_back.keys().map(String::as_str).collect();
+                println!(
+                    "arbiter: {} back to what they were before the arbiter patched them",
+                    agents.join(", ")
+                );
+            } else if restore_config && cfg.arbiter.agents.is_empty() {
+                println!("arbiter: nothing to restore — `agents` is empty");
+            } else if restore_config {
+                println!("arbiter: nothing to restore — no agent default was replaced");
+            }
+        },
+    );
+    Ok(())
+}
+
+/// `arbiter fail PROVIDER [--minutes N] [--reason TEXT] [--clear]` — take a
+/// provider out (or put it back) when its calls fail, before any usage
+/// endpoint can say so.
+pub(crate) fn cmd_arbiter_fail(
+    provider: &str,
+    minutes: Option<i64>,
+    reason: Option<&str>,
+    clear: bool,
+    out: Output,
+) -> Result<()> {
+    let cfg = Config::load()?;
+    let report = enforce::mark_down(&cfg, provider, minutes, reason.map(str::to_owned), clear)?;
+    out.emit(
+        &serde_json::json!({
+            "provider": report.provider,
+            "down": report.down,
+            "until_ms": report.until_ms,
+            "cleared": report.cleared,
+        }),
+        || {
+            if clear && !report.cleared {
+                println!("arbiter: {provider} was not marked down");
+            } else if clear {
+                println!("arbiter: {provider} is back in");
+            } else {
+                let clock = Clock::now(&cfg.arbiter).ok();
+                let until = report
+                    .until_ms
+                    .and_then(|ms| clock.and_then(|c| c.stamp(ms)))
+                    .unwrap_or_else(|| "now".into());
+                println!("arbiter: {provider} is out until {until}");
+            }
+        },
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdrv_oc::config::Weekday;
+    use mdrv_oc::quota::arbiter::{Health, WindowView};
+    use pretty_assertions::assert_eq;
+
+    const NOW: i64 = 1_798_819_200_000; // 2027-01-01 23:00 WIB
+
+    fn window(name: &str, pct: f64, remaining: Option<f64>) -> WindowView {
+        WindowView {
+            name: name.into(),
+            used_pct: pct,
+            used: None,
+            limit: None,
+            remaining,
+            unit: remaining.as_ref().map(|_| "coins".to_owned()),
+            resets_at_ms: Some(NOW + 200 * 60_000),
+            max_pct: Some(95.0),
+            min_remaining: None,
+            ok: true,
+            notes: Vec::new(),
+        }
+    }
+
+    fn decision() -> Decision {
+        Decision {
+            at_ms: NOW,
+            local_time: "2027-01-01T23:00:00+07:00[Asia/Jakarta]".into(),
+            timezone: "Asia/Jakarta".into(),
+            schedule: Some("night".into()),
+            window: Some("mon–fri 23:00–24:00".into()),
+            order: vec![
+                "zaleris".into(),
+                "zai-coding-plan".into(),
+                "openkodo".into(),
+            ],
+            pick: Some(Pick {
+                provider: "zaleris".into(),
+                switch_provider: "zaleris".into(),
+                model: "deepseek-v4.1-flash-1214".into(),
+            }),
+            candidates: vec![
+                Candidate {
+                    provider: "openkodo".into(),
+                    switch_provider: "openkodo".into(),
+                    model: Some("deepseek-v4.1-flash-1214".into()),
+                    health: Health::Ok,
+                    short: false,
+                    held: false,
+                    eligible: true,
+                    rank: Some(2),
+                    reasons: Vec::new(),
+                    windows: vec![window("5h", 10.0, None)],
+                },
+                Candidate {
+                    provider: "zai-coding-plan".into(),
+                    switch_provider: "zai-coding-sleev".into(),
+                    model: Some("glm-5.3-flash".into()),
+                    health: Health::Spent,
+                    short: false,
+                    held: true,
+                    eligible: false,
+                    rank: Some(1),
+                    reasons: vec!["held out since 2027-01-01 22:41: it crossed a limit".into()],
+                    windows: vec![window("5h", 96.0, None)],
+                },
+                Candidate {
+                    provider: "zaleris".into(),
+                    switch_provider: "zaleris".into(),
+                    model: Some("deepseek-v4.1-flash-1214".into()),
+                    health: Health::Ok,
+                    short: false,
+                    held: false,
+                    eligible: true,
+                    rank: Some(0),
+                    reasons: Vec::new(),
+                    windows: vec![window("daily", 62.5, Some(37.5))],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn explain_lists_the_order_then_every_candidate() {
+        let clock = Clock::manual(NOW, 23 * 60, Weekday::Fri);
+        let text = explain_text(&decision(), &clock);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[..3],
+            [
+                "2027-01-01 23:00 +07:00 Asia/Jakarta  schedule: night (mon–fri 23:00–24:00)",
+                "order: zaleris → zai-coding-plan → openkodo",
+                "pick:  zaleris/deepseek-v4.1-flash-1214",
+            ]
+        );
+        // In the order tried, not alphabetical; only the chosen one is the
+        // pick, the next eligible one says how far down it is.
+        let zaleris = text.find("zaleris — ok, pick").unwrap();
+        let zai = text.find("zai-coding-plan — spent, held out").unwrap();
+        let openkodo = text.find("openkodo — ok, 2nd choice").unwrap();
+        assert!(zaleris < zai && zai < openkodo, "{text}");
+        assert!(text.contains("  target zai-coding-sleev/glm-5.3-flash\n"));
+        assert!(text.contains("  held out since 2027-01-01 22:41"));
+        assert!(
+            text.contains("  daily    62.5% used · 37.5 coins left · max 95.0% · resets in 3h 20m")
+        );
+        assert!(text.contains("  5h       96.0% used · max 95.0% · resets in 3h 20m"));
+    }
+
+    #[test]
+    fn short_time_keeps_what_it_does_not_know() {
+        assert_eq!(
+            short_time("2027-01-01T23:00:00+07:00[Asia/Jakarta]"),
+            "2027-01-01 23:00 +07:00"
+        );
+        assert_eq!(short_time(""), "");
+        assert_eq!(short_time("2027-01-01 23:00"), "2027-01-01 23:00");
+    }
+
+    #[test]
+    fn until_scales_with_the_distance() {
+        let clock = Clock::manual(NOW, 23 * 60, Weekday::Fri);
+        assert_eq!(until(NOW, &clock), "now");
+        assert_eq!(until(NOW - 5_000, &clock), "now");
+        assert_eq!(until(NOW + 25 * 60_000, &clock), "in 25 min");
+        assert_eq!(until(NOW + 200 * 60_000, &clock), "in 3h 20m");
+        // Three days out: the date and time, in the clock's (UTC) zone.
+        assert_eq!(until(NOW + 3 * 86_400_000, &clock), "2027-01-04 16:00");
+        // A dry run reads the schedule at `at_ms`, the readings at the
+        // real now.
+        let mut dry = Clock::manual(NOW + 3_600_000, 0, Weekday::Sat);
+        dry.reading_now_ms = NOW;
+        assert_eq!(until(NOW + 25 * 60_000, &dry), "in 25 min");
+    }
+
+    #[test]
+    fn ordinals_take_the_right_suffix() {
+        assert_eq!(ordinal(1), "1st");
+        assert_eq!(ordinal(2), "2nd");
+        assert_eq!(ordinal(3), "3rd");
+        assert_eq!(ordinal(4), "4th");
+        assert_eq!(ordinal(11), "11th");
+        assert_eq!(ordinal(12), "12th");
+        assert_eq!(ordinal(13), "13th");
+        assert_eq!(ordinal(21), "21st");
+        assert_eq!(ordinal(111), "111th");
+    }
+
+    #[test]
+    fn status_names_the_pick_defaults_and_manual_sessions() {
+        // Disabled, so no providers have to be configured; the status is
+        // the same either way.
+        let cfg = Config::parse(
+            "[arbiter]\nenabled = false\ntimezone = \"Asia/Jakarta\"\n",
+            std::path::Path::new("/nowhere/config.toml"),
+        )
+        .unwrap();
+        let clock = Clock::at(&cfg.arbiter, NOW).unwrap();
+        let mut state = State {
+            patched: Some(enforce::Patched {
+                pick: "zaleris/deepseek-v4.1-flash-1214".into(),
+                models: BTreeMap::from([
+                    // The arbiter left build's own model on its provider.
+                    ("build".into(), "zai-coding-sleev/glm-5.4".into()),
+                    ("plan".into(), "zaleris/deepseek-v4.1-flash-1214".into()),
+                ]),
+                at_ms: NOW - 60_000,
+            }),
+            ..Default::default()
+        };
+        state.sessions.insert(
+            "ses_1".into(),
+            enforce::SessionState {
+                seen: Some("routerplus/deepseek-v4.1-flash-1214".into()),
+                seen_since_ms: NOW,
+                manual_until_ms: Some(NOW + 1_800_000),
+                ..Default::default()
+            },
+        );
+        let log = vec![(
+            "2027-01-01 22:58".to_owned(),
+            "manual".to_owned(),
+            "ses_1".to_owned(),
+            "a → b".to_owned(),
+        )];
+        let text = status_text(&cfg, &clock, &state, &decision(), &log);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "arbiter: disabled  (Asia/Jakarta)");
+        assert_eq!(
+            lines[1],
+            "policy:   2027-01-01 23:00  schedule: night (mon–fri 23:00–24:00)  pick: \
+             zaleris/deepseek-v4.1-flash-1214"
+        );
+        assert_eq!(lines[2], "  openkodo         ok       2nd choice");
+        assert_eq!(
+            lines[3],
+            "  zai-coding-plan  spent    held out · held out since 2027-01-01 22:41: it crossed a \
+             limit"
+        );
+        assert_eq!(lines[4], "  zaleris          ok       pick");
+        assert_eq!(
+            lines[5],
+            "defaults: build → zai-coding-sleev/glm-5.4 (its own), plan → \
+             zaleris/deepseek-v4.1-flash-1214  (patched 2027-01-01 22:59)"
+        );
+        assert_eq!(lines[6], "held out: none");
+        assert_eq!(lines[7], "down: none");
+        assert_eq!(lines[8], "sessions:");
+        assert_eq!(
+            lines[9],
+            "  ses_1  routerplus/deepseek-v4.1-flash-1214  (manual until 2027-01-01 23:30)"
+        );
+        assert_eq!(lines[10], "recent (last 1):");
+        assert_eq!(lines[11], "  2027-01-01 22:58  manual   ses_1  a → b");
+        assert_eq!(lines.len(), 12);
+    }
+
+    #[test]
+    fn status_shows_what_a_restore_puts_back() {
+        let cfg = Config::parse(
+            "[arbiter]\nenabled = false\ntimezone = \"Asia/Jakarta\"\n",
+            std::path::Path::new("/nowhere/config.toml"),
+        )
+        .unwrap();
+        let clock = Clock::at(&cfg.arbiter, NOW).unwrap();
+        let mut state = State::default();
+        state
+            .restore
+            .insert("build".into(), Some("zai-coding-sleev/glm-5.4".into()));
+        state.restore.insert("plan".into(), None);
+        let text = status_text(&cfg, &clock, &state, &decision(), &[]);
+        let back = "  reset --restore-config puts back: build → zai-coding-sleev/glm-5.4, plan → \
+                    OpenCode's default";
+        assert!(
+            text.lines().any(|line| line == back),
+            "no {back:?} in:\n{text}"
+        );
+        let after = text.lines().position(|line| line == back).unwrap() + 1;
+        assert_eq!(text.lines().nth(after), Some("held out: none"));
+    }
+}

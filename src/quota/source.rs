@@ -545,10 +545,11 @@ mod tests {
         );
         let loaded = load(&cfg, Path::new("/nowhere/mdrv-oc/config.toml")).unwrap();
         let ids: Vec<&str> = loaded.iter().map(Source::id).collect();
-        assert_eq!(ids, ["kiro", "zai-coding-plan", "zaleris"]);
+        assert_eq!(ids, ["kiro", "routerplus", "zai-coding-plan", "zaleris"]);
         assert_eq!(loaded[0].label(), "Kiro");
         assert_eq!(loaded[0].interval_secs(), Some(120));
-        assert_eq!(loaded[1].interval_secs(), Some(300));
+        assert_eq!(loaded[1].interval_secs(), Some(60));
+        assert_eq!(loaded[2].interval_secs(), Some(300));
     }
 
     #[test]

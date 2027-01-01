@@ -23,6 +23,7 @@ use crate::commands::util::{Output, prompt_line};
 use anyhow::{Context, Result, bail};
 use mdrv_oc as oc;
 use mdrv_oc::config::Config;
+use mdrv_oc::quota::arbiter;
 use mdrv_oc::quota::guard;
 use mdrv_oc::schedule::{self, Job, JobState, ModelRef, Queue};
 use mdrv_oc::server::{self, Endpoint, ServerSession};
@@ -897,6 +898,10 @@ pub(crate) fn cmd_daemon_status(out: Output) -> Result<()> {
         Ok((counts, next))
     })?;
     let guard: Vec<(String, String, String, String, String)> = oc::quota::guard::read_log(5);
+    let arbiter = oc::quota::arbiter::enforce::read_log(5);
+    let arbiter_enabled = oc::config::Config::load()
+        .map(|c| c.arbiter.enabled)
+        .unwrap_or(false);
 
     out.emit(
         &serde_json::json!({
@@ -915,6 +920,15 @@ pub(crate) fn cmd_daemon_status(out: Output) -> Result<()> {
                 "provider": provider,
                 "pct": pct,
             })).collect::<Vec<_>>(),
+            "arbiter": {
+                "enabled": arbiter_enabled,
+                "log": arbiter.iter().map(|(time, kind, session, detail)| serde_json::json!({
+                    "time": time,
+                    "action": kind,
+                    "session": session,
+                    "detail": detail,
+                })).collect::<Vec<_>>(),
+            },
         }),
         || {
             println!(
@@ -960,6 +974,16 @@ pub(crate) fn cmd_daemon_status(out: Output) -> Result<()> {
                     println!("  {time}  {kind:<7} {session}  {provider}  {pct}%");
                 }
             }
+            if !arbiter_enabled {
+                println!("arbiter: disabled");
+            } else if arbiter.is_empty() {
+                println!("arbiter: enabled, no actions logged yet");
+            } else {
+                println!("arbiter (last {}):", arbiter.len());
+                for (time, kind, session, detail) in &arbiter {
+                    println!("  {time}  {kind:<8} {session}  {detail}");
+                }
+            }
         },
     );
     Ok(())
@@ -973,7 +997,9 @@ fn tick_once() -> Result<()> {
     // running sessions they apply to. Its report also says which providers
     // are at stop, for holding scheduled prompts below.
     let report = guard::tick();
-    let holds = if Config::load()
+    let cfg = Config::load();
+    let holds = if cfg
+        .as_ref()
         .map(|c| c.quota.guard.hold_scheduled)
         .unwrap_or(true)
     {
@@ -981,6 +1007,17 @@ fn tick_once() -> Result<()> {
     } else {
         Vec::new()
     };
+
+    // Phase 0b: the arbiter — pick the model for this hour and quota, and
+    // move running sessions (and the agents' default) onto it. It takes the
+    // guard's report so a session the guard just moved is not taken for one
+    // moved by hand. A failure here must not hold the prompts.
+    if let Ok(cfg) = &cfg
+        && cfg.arbiter.enabled
+        && let Err(e) = arbiter::enforce::tick(cfg, &report.routed)
+    {
+        eprintln!("arbiter: {e}");
+    }
 
     // Phase 1: claim due jobs under the lock. A job aimed at a provider at
     // stop is held instead: not claimed, no attempt counted, shown as

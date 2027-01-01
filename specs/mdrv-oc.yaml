@@ -204,6 +204,35 @@ commands:
             spec: ["$files([.toml])"]
             fixture: ["$files"]
             color: ["auto", "always", "never"]
+  - name: arbiter
+    description: Pick and switch models by time of day and provider quota (see docs/arbiter-design.md)
+    commands:
+      - name: pick
+        description: Evaluate the policy now and print the model it picks (exit 0 with a pick, 5 without)
+        flags:
+          --at=: Evaluate at another time ("13:00", "2027-01-04 13:00", "in 2h")
+      - name: explain
+        description: The same decision with every candidate's verdict and reasons
+        flags:
+          --at=: Evaluate at another time, as with pick --at
+      - name: status
+        description: What the daemon is doing — the pick, patched defaults, moved and manual sessions, held-out and down providers
+      - name: fail
+        description: Take a provider out because its calls fail; sessions move off and the pick skips it until the mark expires
+        flags:
+          --minutes=: Keep it out this many minutes (default 10)
+          --reason=: Why, recorded in the log and shown in status
+          --clear: Put it back in ahead of the mark
+        completion:
+          positional:
+            - ["$(mdrv-oc __complete providers)"]
+      - name: reset
+        description: Forget what the arbiter remembers (all sessions by default)
+        flags:
+          --restore-config: Also return the agents' default model to what it was before the arbiter patched it
+        completion:
+          positional:
+            - ["$(mdrv-oc __complete sessions)"]
   - name: doctor
     description: Audit a spec against a live fetch or a recorded response, path by path
     flags:
