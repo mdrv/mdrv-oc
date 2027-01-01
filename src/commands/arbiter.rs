@@ -6,9 +6,10 @@
 // the arbiter remembers (`reset`).
 //
 // `pick` and `explain` only read: the daemon is what moves sessions and
-// patches the agents' default model. With `--at` they are pure policy —
-// the daemon's held-out state is left out, since that records what happened
-// rather than what the schedule says.
+// patches the agents' default model. Their live decision carries the daemon's
+// marks (held-out providers, down marks) so callers see the true pick; with
+// `--at` they are pure policy — the marks are left out, since they record
+// what happened rather than what the schedule says.
 //
 // Exit code as with `quota`: 0 a model was picked, 5 nothing qualifies.
 // ---------------------------------------------------------------------------
@@ -21,7 +22,9 @@ use anyhow::Result;
 use mdrv_oc::Error;
 use mdrv_oc::config::Config;
 use mdrv_oc::quota::arbiter::enforce::{self, State};
-use mdrv_oc::quota::arbiter::{Candidate, Clock, Decision, Held, Pick, WindowView, evaluate};
+use mdrv_oc::quota::arbiter::{
+    Candidate, Clock, Decision, Down, Held, Pick, WindowView, evaluate_with,
+};
 use mdrv_oc::quota::format::{fmt_amount, fmt_pct};
 use mdrv_oc::quota::snapshot::QuotaSnapshot;
 use mdrv_oc::schedule;
@@ -36,8 +39,14 @@ use super::Output;
 /// `provider/model` on one line (the decision as JSON).
 pub(crate) fn cmd_arbiter_pick(at: Option<&str>, out: Output) -> Result<i32> {
     let cfg = Config::load()?;
-    let (clock, snapshots, held) = look(&cfg, at)?;
-    let decision = evaluate(&cfg.arbiter, &clock, &snapshots, &held);
+    let look = look(&cfg, at)?;
+    let decision = evaluate_with(
+        &cfg.arbiter,
+        &look.clock,
+        &look.snapshots,
+        &look.held,
+        &look.down,
+    );
     out.emit(&decision, || {
         println!(
             "{}",
@@ -55,29 +64,52 @@ pub(crate) fn cmd_arbiter_pick(at: Option<&str>, out: Output) -> Result<i32> {
 /// candidate's verdict and reasons.
 pub(crate) fn cmd_arbiter_explain(at: Option<&str>, out: Output) -> Result<i32> {
     let cfg = Config::load()?;
-    let (clock, snapshots, held) = look(&cfg, at)?;
-    let decision = evaluate(&cfg.arbiter, &clock, &snapshots, &held);
-    out.emit(&decision, || print!("{}", explain_text(&decision, &clock)));
+    let look = look(&cfg, at)?;
+    let decision = evaluate_with(
+        &cfg.arbiter,
+        &look.clock,
+        &look.snapshots,
+        &look.held,
+        &look.down,
+    );
+    out.emit(&decision, || {
+        print!("{}", explain_text(&decision, &look.clock))
+    });
     Ok(if decision.pick.is_some() { 0 } else { 5 })
 }
 
-/// The clock, the readings and the held-out set a decision is made from.
-/// Refreshes what is due first; at another time than now, the held-out set
-/// is empty — a dry run of the schedule alone.
-fn look(
-    cfg: &Config,
-    at: Option<&str>,
-) -> Result<(Clock, Vec<QuotaSnapshot>, BTreeMap<String, Held>)> {
+/// What a live decision is made from: the clock, the readings and the enforcement
+/// marks (held-out providers, down marks).
+struct Look {
+    clock: Clock,
+    snapshots: Vec<QuotaSnapshot>,
+    held: BTreeMap<String, Held>,
+    down: BTreeMap<String, Down>,
+}
+
+/// Refreshes what is due first; at another time than now, the marks are empty —
+/// a dry run of the schedule alone.
+fn look(cfg: &Config, at: Option<&str>) -> Result<Look> {
     let snapshots = enforce::refresh(cfg)?;
     if let Some(text) = at {
         let at_ms = schedule::parse_due(Some(text), None, &jiff::ZonedDateTime::now())?;
         let mut clock = Clock::at(&cfg.arbiter, at_ms)?;
-        // The readings are today's; only the schedule is read at `at`.
+        // The readings and marks are today's; only the schedule is read at `at`.
         clock.reading_now_ms = schedule::now_ms();
-        return Ok((clock, snapshots, BTreeMap::new()));
+        return Ok(Look {
+            clock,
+            snapshots,
+            held: BTreeMap::new(),
+            down: BTreeMap::new(),
+        });
     }
-    let held = State::load()?.held;
-    Ok((Clock::now(&cfg.arbiter)?, snapshots, held))
+    let state = State::load()?;
+    Ok(Look {
+        clock: Clock::now(&cfg.arbiter)?,
+        snapshots,
+        held: state.held,
+        down: state.down,
+    })
 }
 
 /// `arbiter explain` in text: the time and schedule, the order, the pick,
@@ -237,12 +269,21 @@ fn short_time(iso: &str) -> String {
 pub(crate) fn cmd_arbiter_status(out: Output) -> Result<()> {
     let cfg = Config::load()?;
     let state = State::load()?;
-    let (clock, snapshots, _) = look(&cfg, None)?;
-    let decision = evaluate(&cfg.arbiter, &clock, &snapshots, &state.held);
+    let look = look(&cfg, None)?;
+    let decision = evaluate_with(
+        &cfg.arbiter,
+        &look.clock,
+        &look.snapshots,
+        &state.held,
+        &state.down,
+    );
     let log = enforce::read_log(5);
 
     out.emit(&status_json(&cfg, &state, &decision, &log), || {
-        print!("{}", status_text(&cfg, &clock, &state, &decision, &log))
+        print!(
+            "{}",
+            status_text(&cfg, &look.clock, &state, &decision, &log)
+        )
     });
     Ok(())
 }

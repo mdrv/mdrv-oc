@@ -321,16 +321,17 @@ unit whenever the spec can expose them:
 
 ## CLI
 
-- `mdrv-oc arbiter pick` — evaluate now (with the daemon's held-out state) and
-  print the chosen `provider/model`; `-j` prints the full `Decision`. Exit 0
-  with a pick, 5 without. This is the contract a Pi extension consumes.
+- `mdrv-oc arbiter pick` — evaluate now (with the daemon's held-out and down
+  marks) and print the chosen `provider/model`; `-j` prints the full
+  `Decision`. Exit 0 with a pick, 5 without. This is the contract a Pi
+  extension consumes.
 - `mdrv-oc arbiter explain` — the same decision with every candidate's verdict,
   reasons and windows; the candidate chosen is `pick`, the next eligible ones
   say how far down the order they are.
 - `--at WHEN` on either — a dry run of the schedule at another time (`HH:MM`
   today or tomorrow if already past, `YYYY-MM-DD HH:MM`, RFC 3339). The
-  readings are the current ones and the held-out state is ignored, so what
-  changes is the schedule and its thresholds.
+  readings are the current ones and the marks are ignored, so what changes is
+  the schedule and its thresholds.
 - `mdrv-oc arbiter status` — enabled or not, the entry in force, the pick,
   each provider's health, the patched defaults, held-out providers,
   providers marked down, tracked sessions (manual cooldowns included) and
