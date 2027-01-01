@@ -59,6 +59,7 @@ min_stay_secs = 600 # do not flap between healthy providers
 resume_pct = 80 # a provider held out comes back below this
 default_max_pct = 95 # for every window without its own max_pct
 min_eta_minutes = 10 # not a target when the primary window runs dry sooner
+probe_interval_secs = 300 # prove a held-down provider is back with a real request
 agents = ["build", "plan"] # whose default model new sessions inherit
 
 [arbiter.providers.zai-coding-plan]
@@ -84,6 +85,10 @@ max_pct = 95
 window = "daily"
 hours = 12
 used_max_pct = 80
+[arbiter.providers.zaleris.probe]
+kind = "chat" # the default: a 1-token completion (kind = "models" is 0 tokens)
+# model and url inherit: the allowlist's default model, the endpoint OpenCode
+# itself uses; set them to probe somewhere else
 
 [arbiter.providers.openkodo]
 models = [{ id = "deepseek-v4.1-flash-1214" }]
@@ -335,6 +340,25 @@ Two ways to mark a provider down:
   sensor contract. `mdrv-oc arbiter plugin` installs the plugin; see
   "The OpenCode plugin" below.
 
+A down mark expires by time; recovery is assumed, not proven. With
+`[arbiter] probe_interval_secs` set the daemon proves it instead: every
+interval, one minimal request goes to the held provider — by default a
+1-token chat completion (`max_tokens: 1`), which costs a few tokens and
+exactly matches what a session would send. `kind = "models"` instead asks
+for `GET /models`: 0 tokens, but it only proves the endpoint and the key.
+A probe that succeeds (`200` and a non-empty reply) clears the mark
+immediately — the log says `probe` / `ok — back in (was out: …)` — so a
+provider comes back the moment it actually works, clock or no clock. A
+failed probe is remembered (`status` shows the last result) and the mark
+stands; probes never feed the breaker, so a flaky provider cannot mark
+itself further down. The request goes to `[arbiter.providers.<id>.probe]
+url` if set, else the provider's `baseURL` in the OpenCode config, else a
+small built-in list of known endpoints; the key is resolved the same way
+quota sources resolve theirs, and is never printed. `[arbiter.providers.
+<id>.probe] enabled = false` opts a provider out. `mdrv-oc arbiter fail
+PROVIDER --probe` marks down without an expiry at all: out until a probe
+passes, however long that takes (`--clear` brings it back by hand).
+
 ### What sessions do with a pick
 
 Enforcement runs every daemon tick (20 s), after the guard, and only touches
@@ -383,8 +407,9 @@ persists: with the arbiter stopped, the last pick remains the default.
 
 - `<state>/mdrv-oc/arbiter.json`: per session the model seen, the model the
   arbiter applied and when, `manual_until`; held-out providers; burn marks;
-  the last patched model; the last decision. The guard's `guard.json` is
-  unchanged.
+  probe records (per downed provider: when it was last probed and how the
+  request went); the last patched model; the last decision. The guard's
+  `guard.json` is unchanged.
 - `<state>/mdrv-oc/arbiter.log`: one tab-separated line per action (`switch`,
   `manual`, `patch`, `held`, `released`), rotated at 512 KiB. `mdrv-oc daemon
   status` shows the last five.
@@ -421,11 +446,18 @@ unit whenever the spec can expose them:
   the schedule, its thresholds, and whether a burn rule is within its hours.
 - `mdrv-oc arbiter status` — enabled or not, the entry in force, the pick,
   each provider's health, the patched defaults, held-out providers, providers
-  burning, providers marked down, tracked sessions (manual cooldowns
-  included) and the recent log.
-- `mdrv-oc arbiter fail PROVIDER [--minutes N] [--reason TEXT] [--clear]` —
-  take a provider out the moment its calls fail (see "Upstream failures");
+  burning, providers marked down, the last probe per held provider and the
+  probe interval, tracked sessions (manual cooldowns included) and the
+  recent log.
+- `mdrv-oc arbiter fail PROVIDER [--minutes N] [--reason TEXT] [--probe] [--clear]`
+  — take a provider out the moment its calls fail (see "Upstream failures");
   sessions on it are moved off and the pick skips it until the mark expires.
+  `--probe` skips the clock: out until a request proves the provider back
+  (needs `[arbiter] probe_interval_secs`), `--minutes` and `--probe` are
+  exclusive.
+- `mdrv-oc arbiter probe PROVIDER` — send one minimal request now and report
+  how it went (`ok`/`fail` and the detail); exit 0 when it passes, 4 when it
+  does not. The same request the daemon's probe tick sends.
 - `mdrv-oc arbiter switch [--to PROVIDER/MODEL] [--session ID] [--reason TEXT]`
   — the agent-facing switch. With `--to`, any allowlisted default-tier model;
   flagship is refused (it is manual-only). Without `--to`, the current pick —

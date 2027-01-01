@@ -89,6 +89,12 @@ pub struct WindowStat {
     /// The window `{pct}` and the guard act on.
     #[serde(default)]
     pub primary: bool,
+    /// Shown next to the primary in the one-line badge (`{shares}`):
+    /// a window whose share alone says too little — OpenKodo's weekly
+    /// block beside its 5-hour one. `[quota.providers.<id>].show_windows`
+    /// overrides which windows a provider shows.
+    #[serde(default)]
+    pub display: bool,
     /// This window on its own, against the thresholds; set by
     /// [`QuotaSnapshot::classify`].
     #[serde(default)]
@@ -469,6 +475,7 @@ mod tests {
             resets_at_ms: Some(1_798_675_200_000),
             primary,
             level: Level::Unknown,
+            display: false,
         }
     }
 
@@ -582,6 +589,7 @@ mod tests {
             resets_at_ms: Some(1_798_675_200_000),
             primary: true,
             level: Level::Unknown,
+            display: false,
         }];
         snap.fetched_at_ms = Some(1_798_600_000_000);
         snap.classify(&thresholds(), 300, 1_798_600_000_000);
@@ -629,6 +637,7 @@ mod tests {
             resets_at_ms,
             primary: true,
             level: Level::Unknown,
+            display: false,
         }];
         snap.fetched_at_ms = Some(at_ms);
         snap.classify(&thresholds(), 60, at_ms);

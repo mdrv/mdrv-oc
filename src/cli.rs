@@ -19,14 +19,14 @@ use mdrv_oc as oc;
 
 use crate::commands::{
     EditArgs, Output, PromptArgs, cmd_arbiter_explain, cmd_arbiter_fail, cmd_arbiter_pick,
-    cmd_arbiter_plugin, cmd_arbiter_reset, cmd_arbiter_status, cmd_arbiter_switch, cmd_config_edit,
-    cmd_config_get, cmd_config_path, cmd_config_set, cmd_config_unset, cmd_daemon,
-    cmd_daemon_status, cmd_project_list, cmd_project_show, cmd_prompt_cancel, cmd_prompt_edit,
-    cmd_prompt_list, cmd_quota_check, cmd_quota_doctor, cmd_quota_history, cmd_quota_list,
-    cmd_quota_spec_new, cmd_quota_status, cmd_quota_test, cmd_quota_watch, cmd_session_export,
-    cmd_session_import, cmd_session_inspect, cmd_session_list, cmd_session_list_server,
-    cmd_session_move, cmd_session_prompt, cmd_session_show, cmd_session_sync, cmd_tui,
-    cmd_tui_extract, first_line, open_db,
+    cmd_arbiter_plugin, cmd_arbiter_probe, cmd_arbiter_reset, cmd_arbiter_status,
+    cmd_arbiter_switch, cmd_config_edit, cmd_config_get, cmd_config_path, cmd_config_set,
+    cmd_config_unset, cmd_daemon, cmd_daemon_status, cmd_project_list, cmd_project_show,
+    cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list, cmd_quota_check, cmd_quota_doctor,
+    cmd_quota_history, cmd_quota_list, cmd_quota_spec_new, cmd_quota_status, cmd_quota_test,
+    cmd_quota_watch, cmd_session_export, cmd_session_import, cmd_session_inspect, cmd_session_list,
+    cmd_session_list_server, cmd_session_move, cmd_session_prompt, cmd_session_show,
+    cmd_session_sync, cmd_tui, cmd_tui_extract, first_line, open_db,
 };
 
 // ---------------------------------------------------------------------------
@@ -521,6 +521,11 @@ pub enum ArbiterCommand {
         #[arg(long, value_name = "MINUTES")]
         minutes: Option<i64>,
 
+        /// Keep it out until a probe succeeds — no expiry, recovery is
+        /// proven by a minimal request every `arbiter.probe_interval_secs`.
+        #[arg(long, conflicts_with = "minutes")]
+        probe: bool,
+
         /// Why, recorded in the log and shown in `status`.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
@@ -528,6 +533,15 @@ pub enum ArbiterCommand {
         /// Put it back in ahead of the mark.
         #[arg(long)]
         clear: bool,
+    },
+
+    /// Send one minimal probe request to a provider now — the request the
+    /// daemon repeats while a provider is held, to see whether it is back.
+    ///
+    /// Exit code: 0 the provider answered, 4 it did not.
+    Probe {
+        /// The provider as configured under [arbiter.providers].
+        provider: String,
     },
 
     /// Move a session to another allowlisted model, or to whatever the
@@ -581,6 +595,10 @@ pub enum QuotaCommand {
     Check {
         /// Providers by id, alias or unique id prefix; default: all.
         providers: Vec<String>,
+
+        /// Show every window in the line, not just the display-worthy ones.
+        #[arg(long)]
+        all: bool,
 
         /// Which template to render, by name: line, detail, warn or stop.
         #[arg(long, value_name = "NAME", default_value = "line")]
@@ -994,10 +1012,15 @@ pub fn run(cli: Cli) -> Result<()> {
             ArbiterCommand::Fail {
                 provider,
                 minutes,
+                probe,
                 reason,
                 clear,
             } => {
-                cmd_arbiter_fail(&provider, minutes, reason.as_deref(), clear, output)?;
+                cmd_arbiter_fail(&provider, minutes, probe, reason.as_deref(), clear, output)?;
+            }
+            ArbiterCommand::Probe { provider } => {
+                let code = cmd_arbiter_probe(&provider, output)?;
+                exit_with(code);
             }
             ArbiterCommand::Switch {
                 to,
@@ -1013,12 +1036,14 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Quota { action } => match action {
             QuotaCommand::Check {
                 providers,
+                all,
                 format,
                 template,
                 color,
             } => {
                 let code = cmd_quota_check(
                     &providers,
+                    all,
                     &format,
                     template.as_deref(),
                     colour_on(color),

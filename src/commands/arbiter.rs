@@ -22,9 +22,10 @@ use anyhow::Result;
 use mdrv_oc::Error;
 use mdrv_oc::config::{ArbiterConfig, Config};
 use mdrv_oc::quota::arbiter::enforce::{self, State};
+use mdrv_oc::quota::arbiter::probe;
 use mdrv_oc::quota::arbiter::{
     BurnMark, Candidate, Clock, Decision, Down, Held, Pick, WindowView, burn_condition,
-    burn_urgency, evaluate_with,
+    burn_urgency, down_until_text, evaluate_with,
 };
 use mdrv_oc::quota::format::{fmt_amount, fmt_pct};
 use mdrv_oc::quota::snapshot::QuotaSnapshot;
@@ -367,6 +368,8 @@ fn status_json(
         "held": state.held,
         "down": state.down,
         "burn": state.burn,
+        "probe": state.probe,
+        "probe_interval_secs": cfg.arbiter.probe_interval_secs,
         "last_tick": state.last,
         "log": log.iter().map(|(time, action, session, detail)| serde_json::json!({
             "time": time,
@@ -526,8 +529,28 @@ pub(crate) fn status_text(
             let _ = writeln!(
                 out,
                 "  {provider}  until {}  {}",
-                clock.stamp(d.until_ms).unwrap_or_default(),
+                down_until_text(d.until_ms, clock),
                 d.reason
+            );
+        }
+    }
+
+    if cfg.arbiter.probe_interval_secs == 0 {
+        out.push_str("probe: off\n");
+    } else if state.probe.is_empty() {
+        out.push_str("probe: none\n");
+    } else {
+        let _ = writeln!(out, "probe (every {}s):", cfg.arbiter.probe_interval_secs);
+        for (provider, r) in &state.probe {
+            let word = if r.ok {
+                "ok".to_owned()
+            } else {
+                format!("fail ({})", r.detail)
+            };
+            let _ = writeln!(
+                out,
+                "  {provider}  last probe {}  {word}",
+                clock.stamp(r.last_at_ms).unwrap_or_default()
             );
         }
     }
@@ -633,17 +656,32 @@ pub(crate) fn cmd_arbiter_reset(
 pub(crate) fn cmd_arbiter_fail(
     provider: &str,
     minutes: Option<i64>,
+    probe_hold: bool,
     reason: Option<&str>,
     clear: bool,
     out: Output,
 ) -> Result<()> {
     let cfg = Config::load()?;
-    let report = enforce::mark_down(&cfg, provider, minutes, reason.map(str::to_owned), clear)?;
+    if probe_hold && cfg.arbiter.probe_interval_secs == 0 {
+        return Err(Error::InvalidInput {
+            msg: "probes are off — set [arbiter] probe_interval_secs first".into(),
+        }
+        .into());
+    }
+    let report = enforce::mark_down(
+        &cfg,
+        provider,
+        minutes,
+        probe_hold,
+        reason.map(str::to_owned),
+        clear,
+    )?;
     out.emit(
         &serde_json::json!({
             "provider": report.provider,
             "down": report.down,
             "until_ms": report.until_ms,
+            "probe": probe_hold,
             "cleared": report.cleared,
         }),
         || {
@@ -651,17 +689,48 @@ pub(crate) fn cmd_arbiter_fail(
                 println!("arbiter: {provider} was not marked down");
             } else if clear {
                 println!("arbiter: {provider} is back in");
+            } else if probe_hold {
+                println!(
+                    "arbiter: {provider} is out until a probe passes (testing every {}s — `arbiter fail {provider} --clear` brings it back by hand)",
+                    cfg.arbiter.probe_interval_secs
+                );
             } else {
                 let clock = Clock::now(&cfg.arbiter).ok();
                 let until = report
                     .until_ms
-                    .and_then(|ms| clock.and_then(|c| c.stamp(ms)))
+                    .and_then(|ms| clock.as_ref().map(|c| down_until_text(ms, c)))
                     .unwrap_or_else(|| "now".into());
                 println!("arbiter: {provider} is out until {until}");
             }
         },
     );
     Ok(())
+}
+
+/// `arbiter probe PROVIDER` — one minimal request to a provider, now: the
+/// request the daemon repeats while a provider is held, to see whether it
+/// is back. Exit code 0 when it answers, 4 when it does not.
+pub(crate) fn cmd_arbiter_probe(provider: &str, out: Output) -> Result<i32> {
+    let cfg = Config::load()?;
+    if !cfg.arbiter.providers.contains_key(provider) {
+        return Err(Error::InvalidInput {
+            msg: format!("no [arbiter.providers.{provider}] entry"),
+        }
+        .into());
+    }
+    let outcome = probe::probe(&cfg, provider, true);
+    out.emit(
+        &serde_json::json!({
+            "provider": provider,
+            "ok": outcome.ok,
+            "detail": outcome.detail,
+        }),
+        || {
+            let word = if outcome.ok { "ok" } else { "fail" };
+            println!("arbiter: probe {provider} — {word} ({})", outcome.detail);
+        },
+    );
+    Ok(if outcome.ok { 0 } else { 4 })
 }
 
 /// `arbiter switch [--to MODEL] [--session ID] [--reason TEXT]` — move one
@@ -973,14 +1042,51 @@ mod tests {
         assert_eq!(lines[6], "held out: none");
         assert_eq!(lines[7], "burn: none");
         assert_eq!(lines[8], "down: none");
-        assert_eq!(lines[9], "sessions:");
+        assert_eq!(lines[9], "probe: off");
+        assert_eq!(lines[10], "sessions:");
         assert_eq!(
-            lines[10],
+            lines[11],
             "  ses_1  routerplus/deepseek-v4.1-flash-1214  (manual until 2027-01-01 23:30)"
         );
-        assert_eq!(lines[11], "recent (last 1):");
-        assert_eq!(lines[12], "  2027-01-01 22:58  manual   ses_1  a → b");
-        assert_eq!(lines.len(), 13);
+        assert_eq!(lines[12], "recent (last 1):");
+        assert_eq!(lines[13], "  2027-01-01 22:58  manual   ses_1  a → b");
+        assert_eq!(lines.len(), 14);
+    }
+
+    #[test]
+    fn status_names_the_probes_and_when_they_are_off() {
+        let mk = |interval: u64| {
+            Config::parse(
+                &format!(
+                    "[arbiter]\nenabled = false\ntimezone = \"Asia/Jakarta\"\nprobe_interval_secs = {interval}\n"
+                ),
+                std::path::Path::new("/nowhere/config.toml"),
+            )
+            .unwrap()
+        };
+        let clock = Clock::at(&mk(300).arbiter, NOW).unwrap();
+        let d = decision();
+        let log: Vec<(String, String, String, String)> = Vec::new();
+        let mut state = State::default();
+        state.probe.insert(
+            "zaleris".to_owned(),
+            probe::ProbeRecord {
+                last_at_ms: NOW,
+                ok: false,
+                detail: "429".into(),
+            },
+        );
+        // Probing on: the section names the last request.
+        let text = status_text(&mk(300), &clock, &state, &d, &log);
+        assert!(text.contains("probe (every 300s):"), "{text}");
+        assert!(
+            text.contains("  zaleris  last probe 2027-01-01 23:00  fail (429)"),
+            "{text}"
+        );
+        // Probing off: one quiet line.
+        let text = status_text(&mk(0), &clock, &state, &d, &log);
+        assert!(text.contains("probe: off"), "{text}");
+        assert!(!text.contains("fail (429)"), "{text}");
     }
 
     #[test]
@@ -1081,6 +1187,7 @@ mod tests {
             unit: None,
             resets_at_ms: Some(NOW + 8 * 3_600_000),
             primary: true,
+            display: false,
             level: Level::Ok,
         });
         snap.level = Level::Ok;

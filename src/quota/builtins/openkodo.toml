@@ -62,6 +62,9 @@ limit = "credits_per_week_micros"
 scale = 0.000001
 unit = "usd"
 resets_at = { path = "resets_7d_at", unit = "iso8601" }
+# The weekly share alongside the 5-hour one in the one-line badge: a 5h
+# reading of 0% says nothing while the week is 60% gone.
+display = true
 
 # The plan share is the MONTHLY allowance (the dashboard's "$0 / $40
 # Monthly"), reported as plan dollars of list-price usage. The docs call

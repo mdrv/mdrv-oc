@@ -52,6 +52,11 @@ pub const DEFAULT_MIN_ETA_MINUTES: f64 = 10.0;
 /// `arbiter.agents`: the agents whose default model follows the pick.
 pub const DEFAULT_AGENTS: [&str; 2] = ["build", "plan"];
 
+/// `arbiter.probe_interval_secs`: probing is opt-in — `0` sends nothing,
+/// and a held provider comes back when its mark expires by time. The
+/// recommended setting is 300: one minimal request every 5 minutes.
+pub const DEFAULT_PROBE_INTERVAL_SECS: u64 = 0;
+
 /// The whole configuration file. `[quota]` and `[arbiter]` exist today; the
 /// shape is ready for more sections.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -302,6 +307,11 @@ pub struct ProviderSettings {
     /// Time-based overrides, see `[quota] warn_minutes` / `stop_minutes`.
     pub warn_minutes: Option<f64>,
     pub stop_minutes: Option<f64>,
+    /// Which windows the one-line badge shows, by name (`5h`, `7d`, …):
+    /// the full list, primary included or not. Default: the primary plus
+    /// whatever the spec marks `display = true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_windows: Option<Vec<String>>,
 }
 
 /// A command plugin: any program that prints one quota snapshot as JSON.
@@ -388,6 +398,11 @@ pub struct ArbiterConfig {
     /// close to full is left out as a target (sessions already there stay).
     /// `0` turns the rule off.
     pub min_eta_minutes: f64,
+    /// Probe a provider that is marked down every this many seconds with
+    /// one minimal request; a success clears the mark, so recovery is
+    /// proven rather than assumed from the clock. `0` (default) sends
+    /// nothing and marks expire by time.
+    pub probe_interval_secs: u64,
     /// OpenCode agents whose default model follows the pick, so new
     /// sessions start on it. Empty disables that.
     pub agents: Vec<String>,
@@ -409,6 +424,7 @@ impl Default for ArbiterConfig {
             resume_pct: DEFAULT_RESUME_PCT,
             default_max_pct: DEFAULT_SWITCH_PCT,
             min_eta_minutes: DEFAULT_MIN_ETA_MINUTES,
+            probe_interval_secs: DEFAULT_PROBE_INTERVAL_SECS,
             agents: DEFAULT_AGENTS.iter().map(|a| (*a).to_owned()).collect(),
             providers: BTreeMap::new(),
             schedule: Vec::new(),
@@ -440,6 +456,11 @@ pub struct ArbiterProvider {
     /// quota up before it resets. Absent = never.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burn: Option<BurnRule>,
+    /// How to prove a held provider is back. Absent inherits every
+    /// default (a 1-token chat completion, the allowlist's default model,
+    /// the endpoint OpenCode itself uses); `enabled = false` opts out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeCfg>,
 }
 
 /// `[arbiter.providers.<id>.burn]` — burn priority (use-it-or-lose-it).
@@ -458,6 +479,41 @@ pub struct BurnRule {
     /// Strict: once the entry is made the rule holds until the window
     /// refreshes or the provider is spent hard.
     pub used_max_pct: f64,
+}
+
+/// `[arbiter.providers.<id>.probe]` — how to prove a held provider is
+/// back with one minimal request. Probes run only while the provider is
+/// marked down, and only when `[arbiter] probe_interval_secs` is set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeCfg {
+    /// `chat` (default) posts a one-token completion — the honest test,
+    /// a few tokens. `models` lists models: 0 tokens, proves the endpoint
+    /// and the key, not inference.
+    #[serde(default)]
+    pub kind: ProbeKind,
+    /// Which model to probe with; default: the allowlist's default-tier
+    /// model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Where to send it; default: the provider's `baseURL` in the
+    /// OpenCode config, else a known endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Turn probing off for this provider alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// What kind of request a probe sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProbeKind {
+    /// A one-token chat completion: proves inference actually works.
+    #[default]
+    Chat,
+    /// A `GET /models`: free, proves reachability and the key only.
+    Models,
 }
 
 /// One entry of a provider's model allowlist.
@@ -712,6 +768,14 @@ impl Config {
                 p.warn_minutes.or(q.warn_minutes),
                 p.stop_minutes.or(q.stop_minutes),
             )?;
+            if let Some(windows) = &p.show_windows
+                && windows.iter().any(|w| w.trim().is_empty())
+            {
+                return Err(config_error(
+                    path,
+                    &format!("quota.providers.{id}: show_windows must not contain an empty name"),
+                ));
+            }
         }
         for (id, c) in &q.commands {
             if c.command.is_empty() {
@@ -801,6 +865,12 @@ impl Config {
                 "arbiter.min_eta_minutes must be 0 or a positive number of minutes",
             ));
         }
+        if a.probe_interval_secs != 0 && a.probe_interval_secs < 5 {
+            return Err(config_error(
+                path,
+                "arbiter.probe_interval_secs must be 0 (off) or at least 5",
+            ));
+        }
         for agent in &a.agents {
             if agent.trim().is_empty() {
                 return Err(config_error(
@@ -869,6 +939,19 @@ impl Config {
                         path,
                         &format!("{b}: used_max_pct must be above 0 and at most 100"),
                     ));
+                }
+            }
+            if let Some(probe) = &p.probe {
+                let s = format!("{section}.probe");
+                if let Some(model) = &probe.model
+                    && model.trim().is_empty()
+                {
+                    return Err(config_error(path, &format!("{s}: model must not be empty")));
+                }
+                if let Some(url) = &probe.url
+                    && url.trim().is_empty()
+                {
+                    return Err(config_error(path, &format!("{s}: url must not be empty")));
                 }
             }
         }
@@ -1731,10 +1814,63 @@ max_pct = 80
                 "[arbiter.providers.p.burn]\nwindow = \"5h\"\nhours = 1\nused_max_pct = 101\n",
                 "used_max_pct must be above 0 and at most 100",
             ),
+            (
+                "[arbiter]\nprobe_interval_secs = 3\n",
+                "arbiter.probe_interval_secs must be 0 (off) or at least 5",
+            ),
+            (
+                "[arbiter.providers.p.probe]\nmodel = \"\"\n",
+                "arbiter.providers.p.probe: model must not be empty",
+            ),
+            (
+                "[arbiter.providers.p.probe]\nurl = \" \"\n",
+                "arbiter.providers.p.probe: url must not be empty",
+            ),
+            (
+                "[quota.providers.p]\nshow_windows = [\"5h\", \"\"]\n",
+                "quota.providers.p: show_windows must not contain an empty name",
+            ),
         ] {
             let err = Config::parse(text, path).unwrap_err();
             assert!(err.to_string().contains(want), "{err}");
         }
+    }
+
+    #[test]
+    fn probe_rules_and_show_windows_are_read_as_written() {
+        let path = Path::new("config.toml");
+        let cfg = Config::parse(
+            r#"
+[arbiter]
+probe_interval_secs = 300
+
+[arbiter.providers.zaleris]
+models = [{ id = "deepseek-v4.1-flash-1214" }]
+
+[arbiter.providers.zaleris.probe]
+kind = "models"
+model = "deepseek-v4.1-flash-1214"
+url = "https://ai.zaleris.com/v1"
+
+[quota.providers.openkodo]
+show_windows = ["5h", "7d"]
+"#,
+            path,
+        )
+        .unwrap();
+        let probe = cfg.arbiter.providers["zaleris"].probe.as_ref().unwrap();
+        assert_eq!(probe.kind, ProbeKind::Models);
+        assert_eq!(probe.model.as_deref(), Some("deepseek-v4.1-flash-1214"));
+        assert_eq!(probe.url.as_deref(), Some("https://ai.zaleris.com/v1"));
+        assert_eq!(
+            cfg.quota.providers["openkodo"].show_windows.as_deref(),
+            Some(&["5h".to_owned(), "7d".to_owned()][..])
+        );
+
+        // Defaults: probing off, every rule inherited.
+        let plain = Config::parse("[arbiter]\n", path).unwrap();
+        assert_eq!(plain.arbiter.probe_interval_secs, 0);
+        assert!(plain.arbiter.providers.values().all(|p| p.probe.is_none()));
     }
 
     #[test]

@@ -17,9 +17,9 @@
 // terminal?), never by a template.
 // ===========================================================================
 
-use super::snapshot::{Level, QuotaSnapshot, Sample};
+use super::snapshot::{Level, QuotaSnapshot, Sample, WindowStat};
 
-pub const DEFAULT_LINE: &str = "{label} {mark}{pct}{reset_in}{stale}{error}";
+pub const DEFAULT_LINE: &str = "{label} {mark}{shares}{stale}{error}";
 
 pub const DEFAULT_DETAIL: &str =
     "{label} ({provider}) · {status}{plan}\n{windows}{burn}{warnings}{ago}{stale}{error}";
@@ -50,6 +50,7 @@ pub const PLACEHOLDERS: &[&str] = &[
     "mark",
     "plan",
     "pct",
+    "shares",
     "bar",
     "used",
     "limit",
@@ -261,8 +262,43 @@ fn expand(name: &str, s: &QuotaSnapshot, now: i64, colour: bool) -> String {
             .map(|w| format!("  ⚠ {w}\n"))
             .collect::<String>(),
         "windows" => render_windows(s, now, colour),
+        "shares" => render_shares(s, now, colour),
         _ => format!("{{{name}}}"),
     }
+}
+
+/// The `{shares}` expansion: the windows the one-line badge shows — the
+/// primary, plus whatever the spec marks `display = true` — one segment
+/// each, ` | `-joined. A single window keeps the classic shape
+/// (`0.0% · resets in 4h00m`, no name); several name themselves
+/// (`5h 0.0% · resets in 4h00m | 7d 2.3% · resets in 3d05h`). Painted by
+/// each window's own level, so one share can warn while the other is fine.
+fn render_shares(s: &QuotaSnapshot, now: i64, colour: bool) -> String {
+    let shown: Vec<&WindowStat> = s
+        .windows
+        .iter()
+        .filter(|w| w.primary || w.display)
+        .collect();
+    let name_them = shown.len() > 1;
+    shown
+        .iter()
+        .map(|w| {
+            let mut seg = if name_them {
+                format!("{} ", w.name)
+            } else {
+                String::new()
+            };
+            seg.push_str(&fmt_pct(w.used_pct));
+            if let Some(ms) = w.resets_at_ms {
+                seg.push_str(&format!(" · resets {}", fmt_until(ms, now)));
+            }
+            // One window behaves exactly like the old `{pct}{reset_in}`:
+            // painted by the snapshot's level.
+            let level = if name_them { w.level } else { s.level };
+            if colour { paint(seg, level) } else { seg }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// `97.0%`, `94.4%` — always one decimal, so numbers line up.
@@ -464,6 +500,7 @@ mod tests {
             resets_at_ms,
             primary: true,
             level,
+            display: false,
         }];
         s
     }
@@ -490,6 +527,32 @@ mod tests {
         );
         let unknown = QuotaSnapshot::empty("kodo", "Kodo");
         assert_eq!(line(&unknown, now, false), "Kodo … ");
+    }
+
+    #[test]
+    fn the_badge_shares_every_display_window() {
+        let now = 1_000_000;
+        let mut s = snap(Level::Ok, 7.0, Some(now + 3 * 3_600_000 + 12 * 60_000));
+        s.windows.push(WindowStat {
+            name: "7d".into(),
+            used_pct: 2.3,
+            used: None,
+            limit: None,
+            remaining: None,
+            unit: None,
+            resets_at_ms: Some(now + 3 * 86_400_000 + 5 * 3_600_000),
+            primary: false,
+            level: Level::Ok,
+            display: true,
+        });
+        // Two display-worthy windows name themselves.
+        assert_eq!(
+            line(&s, now, false),
+            "GLM 5h 7.0% · resets in 3h12m | 7d 2.3% · resets in 3d05h"
+        );
+        // Hidden again, the badge keeps the classic single-window shape.
+        s.windows[1].display = false;
+        assert_eq!(line(&s, now, false), "GLM 7.0% · resets in 3h12m");
     }
 
     #[test]
@@ -555,7 +618,7 @@ mod tests {
         }
         assert_eq!(
             validate("{label} {nope}").unwrap_err(),
-            "unknown placeholder {nope} (known: {label} {provider} {status} {mark} {plan} {pct} {bar} {used} {limit} {unit} {reset} {reset_in} {rate} {eta} {burn} {ago} {stale} {error} {exhausted} {target} {from} {to} {reason} {schedule} {windows} {warnings})"
+            "unknown placeholder {nope} (known: {label} {provider} {status} {mark} {plan} {pct} {shares} {bar} {used} {limit} {unit} {reset} {reset_in} {rate} {eta} {burn} {ago} {stale} {error} {exhausted} {target} {from} {to} {reason} {schedule} {windows} {warnings})"
         );
         assert!(
             validate("{open").is_ok(),
@@ -628,6 +691,7 @@ mod tests {
             resets_at_ms: None,
             primary: false,
             level: Level::Ok,
+            display: false,
         }];
         assert_eq!(
             render("{windows}", &s, 0, false),

@@ -27,6 +27,7 @@
 // ===========================================================================
 
 pub mod enforce;
+pub mod probe;
 
 use std::collections::BTreeMap;
 
@@ -229,6 +230,16 @@ pub struct Down {
 /// window refreshes or the provider is spent hard — the used percent is
 /// not re-checked each tick, so a window the burning itself pushes past
 /// the threshold keeps burning (no flapping at the line).
+/// When a mark ends, in words: a probe-gated hold has no clock time —
+/// `i64::MAX` means "when a probe succeeds".
+pub fn down_until_text(until_ms: i64, clock: &Clock) -> String {
+    if until_ms == i64::MAX {
+        "a probe passes".into()
+    } else {
+        clock.stamp(until_ms).unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BurnMark {
     /// The window being burned.
@@ -593,7 +604,7 @@ pub fn evaluate_with(
                 c.health = Health::Spent;
                 c.reasons.push(format!(
                     "marked down until {}: {}",
-                    clock.stamp(d.until_ms).unwrap_or_default(),
+                    down_until_text(d.until_ms, clock),
                     d.reason
                 ));
             }
@@ -1008,6 +1019,7 @@ mod tests {
                 resets_at_ms: Some(RESET),
                 primary: true,
                 level: Level::Ok,
+                display: false,
             })
             .collect();
         s.level = Level::Ok;

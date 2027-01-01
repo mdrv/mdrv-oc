@@ -266,6 +266,7 @@ mdrv-oc quota watch --interval 2 --format detail
 mdrv-oc quota list                 # sources in effect + where keys come from
 mdrv-oc quota check --format detail        # per-window table with bars
 mdrv-oc quota check --template '{label} {pct}'   # any template ({bar} {reset_in} …)
+mdrv-oc quota check --all                  # every window in the one-line badge
 
 # try a spec against a recorded response, no network needed
 mdrv-oc quota test --spec ./myprovider.toml --fixture response.json
@@ -442,6 +443,8 @@ zaleris/deepseek-v4.1-flash-1214
 $ mdrv-oc arbiter explain             # the decision, every candidate's verdict
 $ mdrv-oc arbiter status              # what the daemon has done
 $ mdrv-oc arbiter fail zaleris --minutes 10 --reason "upstream limit"
+$ mdrv-oc arbiter fail zaleris --probe # hold until a real request succeeds
+$ mdrv-oc arbiter probe zaleris        # test a provider with one request
 $ mdrv-oc arbiter plugin              # install the OpenCode plugin
 $ mdrv-oc arbiter switch --to zai-coding-sleev/glm-5.3-flash
 $ mdrv-oc arbiter reset --restore-config
@@ -460,6 +463,18 @@ refresh with most of it unspent is picked ahead of the order:
 `[arbiter.providers.<id>.burn]` names the window, how close to its reset and
 how much used is still worth burning down. The burn holds until the window
 refreshes, the provider is spent hard, or the breaker takes it down.
+
+Recovery from an outage is proven, not assumed: with
+`[arbiter] probe_interval_secs` the daemon sends a held provider one minimal
+request (a 1-token completion by default) every interval and clears its down
+mark the moment one succeeds. `arbiter fail zaleris --probe` holds a broken
+provider out with no expiry at all — back the instant a request passes, not
+when a clock runs out.
+
+```console
+$ mdrv-oc arbiter probe zai-coding-plan   # one minimal request, now
+arbiter: probe zai-coding-plan — ok (ok)
+```
 
 The installed OpenCode plugin feeds the failure inbox from OpenCode's retry
 hook and moves a failing session to the current pick from the first retry on

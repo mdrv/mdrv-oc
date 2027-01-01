@@ -224,9 +224,27 @@ fn finish(
         });
     let interval_secs = cfg.quota.interval_secs_or(id, interval_hint);
     snap.classify(&cfg.quota.thresholds(id), interval_secs, now);
+    apply_show_windows(&mut snap, cfg);
     Fetched {
         snap,
         interval_secs,
+    }
+}
+
+/// `[quota.providers.<id>] show_windows`: the one-line badge shows exactly
+/// these windows, primary included or not. Absent, a snapshot keeps what
+/// its spec declared: the primary plus anything marked `display = true`.
+fn apply_show_windows(snap: &mut QuotaSnapshot, cfg: &Config) {
+    let Some(wanted) = cfg
+        .quota
+        .providers
+        .get(&snap.provider)
+        .and_then(|p| p.show_windows.as_ref())
+    else {
+        return;
+    };
+    for w in &mut snap.windows {
+        w.display = wanted.iter().any(|name| name == &w.name);
     }
 }
 
@@ -570,6 +588,61 @@ mod tests {
 
     /// Drives a real `sh` — unix only; Windows runners have no `sh` on PATH.
     #[cfg(unix)]
+    #[test]
+    fn show_windows_decides_what_the_badge_shares() {
+        use crate::quota::snapshot::Level;
+        let mk = || Reading {
+            windows: vec![
+                WindowStat {
+                    name: "5h".into(),
+                    used_pct: 10.0,
+                    used: None,
+                    limit: None,
+                    remaining: None,
+                    unit: None,
+                    resets_at_ms: None,
+                    primary: true,
+                    level: Level::Ok,
+                    display: false,
+                },
+                WindowStat {
+                    name: "7d".into(),
+                    used_pct: 20.0,
+                    used: None,
+                    limit: None,
+                    remaining: None,
+                    unit: None,
+                    resets_at_ms: None,
+                    primary: false,
+                    level: Level::Ok,
+                    // As the builtin spec declares it.
+                    display: true,
+                },
+            ],
+            plan: None,
+            exhausted: false,
+            warnings: Vec::new(),
+            credential: None,
+        };
+        let path = std::path::Path::new("/nowhere/config.toml");
+        let cfg = crate::config::Config::parse(
+            "[quota.providers.openkodo]\nshow_windows = [\"7d\"]\n",
+            path,
+        )
+        .unwrap();
+        let snap = finish("openkodo", "Kodo", Ok(mk()), &cfg, None).snap;
+        // The list is the whole truth: what it omits is hidden, even the
+        // primary.
+        assert!(!snap.windows[0].display);
+        assert!(snap.windows[1].display);
+
+        // No override: what the spec declared stands.
+        let cfg = crate::config::Config::parse("[quota]\n", path).unwrap();
+        let snap = finish("openkodo", "Kodo", Ok(mk()), &cfg, None).snap;
+        assert!(!snap.windows[0].display);
+        assert!(snap.windows[1].display);
+    }
+
     #[test]
     fn a_plugin_snapshot_is_normalised() {
         let plugin = CommandSource {

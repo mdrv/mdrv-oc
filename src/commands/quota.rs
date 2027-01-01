@@ -33,6 +33,7 @@ use super::Output;
 /// readings, and render them.
 pub(crate) fn cmd_quota_check(
     providers: &[String],
+    all_windows: bool,
     format_name: &str,
     custom_template: Option<&str>,
     colour: bool,
@@ -40,7 +41,15 @@ pub(crate) fn cmd_quota_check(
 ) -> Result<i32> {
     let cfg = Config::load()?;
     let selected = selected_sources(&cfg, providers)?;
-    let snapshots = source::refresh(&selected, &cfg, true)?;
+    let mut snapshots = source::refresh(&selected, &cfg, true)?;
+    if all_windows {
+        // `--all` treats every window as display-worthy for this render.
+        for snap in &mut snapshots {
+            for w in &mut snap.windows {
+                w.display = true;
+            }
+        }
+    }
     render_snapshots(&snapshots, &cfg, format_name, custom_template, colour, out)
 }
 

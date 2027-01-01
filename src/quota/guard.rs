@@ -725,6 +725,7 @@ mod tests {
             resets_at_ms: Some(resets_at_ms),
             primary: true,
             level: Level::Unknown,
+            display: false,
         }];
         s.fetched_at_ms = Some(now_ms());
         s.classify(
@@ -1244,6 +1245,7 @@ mod tests {
             resets_at_ms: Some(1_798_675_200_000),
             primary: true,
             level: Level::Unknown,
+            display: false,
         }];
         s.fetched_at_ms = Some(now_ms());
         s.classify(

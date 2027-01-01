@@ -31,9 +31,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::probe::{self, ProbeRecord};
 use super::{
-    BurnMark, Clock, Decision, Down, Health, Held, HeldWindow, Pick, burn_condition, evaluate_with,
-    held_out, provider_for,
+    BurnMark, Clock, Decision, Down, Health, Held, HeldWindow, Pick, burn_condition,
+    down_until_text, evaluate_with, held_out, provider_for,
 };
 use crate::config::{Config, ModelTier};
 use crate::error::{Error, Result};
@@ -81,6 +82,10 @@ pub struct State {
     /// refreshes or the provider is spent hard.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub burn: BTreeMap<String, BurnMark>,
+    /// The last probe per provider — what `status` shows and what paces
+    /// the next request. Probes only run while a provider is held.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub probe: BTreeMap<String, ProbeRecord>,
     /// The last agent-default patch that went through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patched: Option<Patched>,
@@ -252,6 +257,64 @@ pub fn refresh(cfg: &Config) -> Result<Vec<QuotaSnapshot>> {
     source::refresh_stale(&sources, cfg, true)
 }
 
+/// Probe held providers: one minimal request per interval, to the first
+/// due provider in id order. A success clears the mark — the provider is
+/// back — a failure records the outcome and leaves the mark alone. The
+/// `run` seam keeps tests off the network.
+fn probe_tick(
+    state: &mut State,
+    cfg: &Config,
+    clock: &Clock,
+    run: &mut dyn FnMut(&Config, &str) -> probe::Outcome,
+) {
+    let interval = cfg.arbiter.probe_interval_secs;
+    if interval == 0 {
+        return;
+    }
+    let now = clock.at_ms;
+    let due = state
+        .down
+        .iter()
+        .filter(|(_, d)| d.until_ms > now)
+        .find(|(id, _)| {
+            let enabled = cfg
+                .arbiter
+                .providers
+                .get(*id)
+                .and_then(|p| p.probe.as_ref())
+                .and_then(|p| p.enabled)
+                .unwrap_or(true);
+            enabled
+                && state
+                    .probe
+                    .get(*id)
+                    .is_none_or(|r| now - r.last_at_ms >= (interval as i64).saturating_mul(1000))
+        })
+        .map(|(id, _)| id.clone());
+    let Some(id) = due else { return };
+    let outcome = run(cfg, &id);
+    state.probe.insert(
+        id.clone(),
+        ProbeRecord {
+            last_at_ms: now,
+            ok: outcome.ok,
+            detail: outcome.detail.clone(),
+        },
+    );
+    if outcome.ok {
+        if let Some(d) = state.down.remove(&id) {
+            log(
+                clock,
+                "probe",
+                &id,
+                &format!("ok — back in (was out: {})", d.reason),
+            );
+        }
+    } else {
+        log(clock, "probe", &id, &format!("fail: {}", outcome.detail));
+    }
+}
+
 /// Decide at `now` (the wall clock when `None`) and act on it.
 pub fn apply(
     state: &mut State,
@@ -267,6 +330,12 @@ pub fn apply(
     // Marks that have run their course are forgotten.
     state.down.retain(|_, d| d.until_ms > now);
     update_burn(state, arbiter, snapshots, &clock);
+    // Recovery is proven, not assumed from the clock: one minimal request
+    // per interval to a held provider; a success clears its mark before
+    // the decision below is made.
+    probe_tick(state, cfg, &clock, &mut |cfg, id| {
+        probe::probe(cfg, id, true)
+    });
     let decision = evaluate_with(
         arbiter,
         &clock,
@@ -469,7 +538,9 @@ fn switch_to_ep(
     snapshots: &[QuotaSnapshot],
 ) -> Result<SwitchReport> {
     let mut state = State::load_from(path)?;
-    let clock = Clock::now(&cfg.arbiter)?;
+    // The caller's `now` is authoritative — the tick passes its tick
+    // clock, the CLI the wall clock — so tests can pin time.
+    let clock = Clock::at(&cfg.arbiter, now)?;
 
     // The target: explicit and allowlisted, or the policy's current pick.
     let (switch_provider, model, detail);
@@ -686,6 +757,7 @@ pub fn mark_down(
     cfg: &Config,
     provider: &str,
     minutes: Option<i64>,
+    probe: bool,
     reason: Option<String>,
     clear: bool,
 ) -> Result<MarkReport> {
@@ -694,6 +766,7 @@ pub fn mark_down(
         &cfg.arbiter,
         provider,
         minutes,
+        probe,
         reason,
         clear,
     )
@@ -704,6 +777,7 @@ pub fn mark_down_at(
     arbiter: &crate::config::ArbiterConfig,
     provider: &str,
     minutes: Option<i64>,
+    probe: bool,
     reason: Option<String>,
     clear: bool,
 ) -> Result<MarkReport> {
@@ -727,7 +801,12 @@ pub fn mark_down_at(
             cleared: removed,
         }
     } else {
-        let until = now + minutes.unwrap_or(DOWN_MS / 60_000) * 60_000;
+        let until = if probe {
+            // No clock to wait for: the mark ends when a probe succeeds.
+            i64::MAX
+        } else {
+            now + minutes.unwrap_or(DOWN_MS / 60_000) * 60_000
+        };
         let reason = reason.unwrap_or_else(|| "marked down by hand".into());
         let entry = state
             .down
@@ -743,7 +822,7 @@ pub fn mark_down_at(
             &clock,
             "down",
             provider,
-            &format!("until {}: {reason}", clock.stamp(until).unwrap_or_default()),
+            &format!("until {}: {reason}", down_until_text(until, &clock)),
         );
         MarkReport {
             provider: provider.to_owned(),
@@ -1483,6 +1562,7 @@ order = ["zaleris", "zai-coding-plan", "openkodo", "routerplus"]
                 resets_at_ms: Some(RESET),
                 primary: true,
                 level: Level::Ok,
+                display: false,
             })
             .collect();
         s.level = Level::Ok;
@@ -2868,6 +2948,153 @@ order = ["zai-coding-plan", "zaleris"]
     }
 
     #[test]
+    fn probes_run_one_per_interval_and_a_success_clears_the_mark() {
+        let cfg = config("probe_interval_secs = 300");
+        let dir = scratch("probe-clear");
+        let path = dir.join("arbiter.json");
+        mark_down_at(
+            &path,
+            &cfg.arbiter,
+            "zaleris",
+            None,
+            false,
+            Some("upstream limit".into()),
+            false,
+        )
+        .unwrap();
+        let mut state = State::load_from(&path).unwrap();
+        let clock = Clock::manual(NOW, 10 * 60, Weekday::Fri);
+
+        // A failing probe keeps the mark and is remembered.
+        let mut sent: Vec<String> = Vec::new();
+        probe_tick(&mut state, &cfg, &clock, &mut |_, id| {
+            sent.push(id.to_owned());
+            probe::Outcome::fail("429")
+        });
+        assert_eq!(sent, ["zaleris"]);
+        assert!(state.down.contains_key("zaleris"));
+        assert_eq!(state.probe["zaleris"].detail, "429");
+
+        // Inside the interval nothing new is sent.
+        probe_tick(&mut state, &cfg, &clock, &mut |_, _| {
+            sent.push("again".into());
+            probe::Outcome::fail("429")
+        });
+        assert_eq!(sent.len(), 1);
+
+        // A success clears the mark, and the next tick has nothing to probe.
+        let later = Clock::manual(NOW + 5 * MIN, 15 * 60, Weekday::Fri);
+        probe_tick(&mut state, &cfg, &later, &mut |_, _| probe::Outcome {
+            ok: true,
+            detail: "200".into(),
+        });
+        assert!(!state.down.contains_key("zaleris"));
+        assert!(state.probe["zaleris"].ok);
+        probe_tick(&mut state, &cfg, &later, &mut |_, _| {
+            sent.push("after".into());
+            probe::Outcome::fail("429")
+        });
+        assert_eq!(sent.len(), 1);
+
+        // The record survives a save/load.
+        state.save_to(&path).unwrap();
+        let back = State::load_from(&path).unwrap();
+        assert!(!back.down.contains_key("zaleris"));
+        assert!(back.probe["zaleris"].ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probing_is_off_without_an_interval() {
+        let cfg = config("");
+        let mut state = State::default();
+        state.down.insert(
+            "zaleris".to_owned(),
+            Down {
+                at_ms: NOW,
+                until_ms: NOW + 10 * MIN,
+                reason: "x".into(),
+            },
+        );
+        probe_tick(
+            &mut state,
+            &cfg,
+            &Clock::manual(NOW, 0, Weekday::Fri),
+            &mut |_, _| {
+                panic!("no request without an interval");
+            },
+        );
+    }
+
+    #[test]
+    fn a_probe_can_be_switched_off_per_provider() {
+        let cfg = config(
+            "probe_interval_secs = 300\n\n[arbiter.providers.zaleris.probe]\nenabled = false\n",
+        );
+        let mut state = State::default();
+        state.down.insert(
+            "zaleris".to_owned(),
+            Down {
+                at_ms: NOW,
+                until_ms: NOW + 10 * MIN,
+                reason: "x".into(),
+            },
+        );
+        probe_tick(
+            &mut state,
+            &cfg,
+            &Clock::manual(NOW, 0, Weekday::Fri),
+            &mut |_, _| {
+                panic!("this provider opted out");
+            },
+        );
+        assert!(state.down.contains_key("zaleris"));
+        assert!(state.probe.is_empty());
+    }
+
+    #[test]
+    fn a_probe_hold_waits_for_a_probe_not_the_clock() {
+        let cfg = config("");
+        let dir = scratch("probe-hold");
+        let path = dir.join("arbiter.json");
+        let report = mark_down_at(
+            &path,
+            &cfg.arbiter,
+            "zaleris",
+            None,
+            true,
+            Some("still broken".into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.until_ms, Some(i64::MAX));
+        let state = State::load_from(&path).unwrap();
+        assert_eq!(state.down["zaleris"].until_ms, i64::MAX);
+
+        // Out at any clock, in words rather than a stamp.
+        let clock = Clock::manual(NOW + 90 * MIN, 11 * 60 + 30, Weekday::Fri);
+        let d = evaluate_with(
+            &cfg.arbiter,
+            &clock,
+            &healthy(),
+            &BTreeMap::new(),
+            &state.down,
+            &BTreeMap::new(),
+        );
+        let zaleris = d.candidate("zaleris").unwrap();
+        assert_eq!(zaleris.health, Health::Spent);
+        assert!(
+            zaleris
+                .reasons
+                .iter()
+                .any(|r| r.contains("marked down until a probe passes")),
+            "{:?}",
+            zaleris.reasons
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mark_down_takes_a_provider_out_and_clear_brings_it_back() {
         let cfg = config("");
         let dir = scratch("mark-down");
@@ -2878,6 +3105,7 @@ order = ["zai-coding-plan", "zaleris"]
             &cfg.arbiter,
             "zaleris",
             Some(15),
+            false,
             Some("upstream limit".into()),
             false,
         )
@@ -2890,14 +3118,14 @@ order = ["zai-coding-plan", "zaleris"]
         );
 
         // An unknown provider is refused.
-        assert!(mark_down_at(&path, &cfg.arbiter, "nope", None, None, false).is_err());
+        assert!(mark_down_at(&path, &cfg.arbiter, "nope", None, false, None, false).is_err());
 
         // Clearing removes the mark; clearing again finds nothing.
-        let report = mark_down_at(&path, &cfg.arbiter, "zaleris", None, None, true).unwrap();
+        let report = mark_down_at(&path, &cfg.arbiter, "zaleris", None, false, None, true).unwrap();
         assert!(!report.down && report.cleared);
         assert!(State::load_from(&path).unwrap().down.is_empty());
         assert!(
-            !mark_down_at(&path, &cfg.arbiter, "zaleris", None, None, true)
+            !mark_down_at(&path, &cfg.arbiter, "zaleris", None, false, None, true)
                 .unwrap()
                 .cleared
         );

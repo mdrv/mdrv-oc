@@ -157,6 +157,10 @@ pub struct Window {
     /// The window `{pct}` and the guard act on.
     #[serde(default)]
     pub primary: bool,
+    /// Also show this window in the one-line badge's `{shares}` — for a
+    /// provider whose primary alone says too little (OpenKodo's 7d).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<bool>,
 }
 
 /// When the window resets: `"nextResetTime"` (epoch milliseconds) or
@@ -767,6 +771,7 @@ impl Spec {
             unit: window.unit.clone(),
             resets_at_ms,
             primary: window.primary,
+            display: window.display.unwrap_or(false),
             level: super::snapshot::Level::Unknown,
         }))
     }
@@ -1261,6 +1266,7 @@ mod tests {
                 resets_at_ms: Some(1_798_616_886_541),
                 primary: true,
                 level: crate::quota::snapshot::Level::Unknown,
+                display: false,
             }]
         );
     }
