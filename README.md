@@ -455,6 +455,12 @@ to), respects manual `/model` choices for a configurable cooldown, and keeps
 subagents and sessions outside the allowlist alone. `arbiter reset
 --restore-config` puts the patched agents back to the model they had before.
 
+Quota that resets is quota lost, so a provider whose window is about to
+refresh with most of it unspent is picked ahead of the order:
+`[arbiter.providers.<id>.burn]` names the window, how close to its reset and
+how much used is still worth burning down. The burn holds until the window
+refreshes, the provider is spent hard, or the breaker takes it down.
+
 The installed OpenCode plugin feeds the failure inbox from OpenCode's retry
 hook and moves a failing session to the current pick from the first retry on
 (`402`/`429`/`insufficient_coins`/"reached its limit"), so an outage costs

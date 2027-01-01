@@ -71,11 +71,19 @@ models = [
 max_pct = 95
 [arbiter.providers.zai-coding-plan.windows.7d]
 max_pct = 95
+[arbiter.providers.zai-coding-plan.burn]
+window = "5h" # use this window down before it resets…
+hours = 1 # …while it resets within this many hours
+used_max_pct = 90 # …and it is under this much used when the burn starts
 
 [arbiter.providers.zaleris]
 models = [{ id = "deepseek-v4.1-flash-1214" }]
 [arbiter.providers.zaleris.windows.daily]
 max_pct = 95
+[arbiter.providers.zaleris.burn]
+window = "daily"
+hours = 12
+used_max_pct = 80
 
 [arbiter.providers.openkodo]
 models = [{ id = "deepseek-v4.1-flash-1214" }]
@@ -88,6 +96,10 @@ min_remaining = "2 usd"
 [arbiter.providers.openkodo.windows.monthly]
 max_pct = 90
 min_remaining = "5 usd"
+[arbiter.providers.openkodo.burn]
+window = "7d"
+hours = 48
+used_max_pct = 80
 
 [arbiter.providers.routerplus]
 models = [{ id = "deepseek/deepseek-v4.1-flash-1214" }]
@@ -95,6 +107,10 @@ models = [{ id = "deepseek/deepseek-v4.1-flash-1214" }]
 max_pct = 95
 [arbiter.providers.routerplus.windows.credit]
 max_pct = 95
+[arbiter.providers.routerplus.burn]
+window = "pass"
+hours = 72
+used_max_pct = 80
 
 [[arbiter.schedule]]
 name = "weekday-night"
@@ -181,11 +197,15 @@ Notes:
 - The model allowlist is authoritative. Every automatic switch, and every
   `[[quota.routes]]` target while the arbiter is enabled, must be a `default`
   tier model in this list.
+- `burn` is optional and off unless configured ("Burn priority" below). Its
+  `window` must be one the reading reports _with_ a reset time; `openkodo`
+  monthly and `routerplus` credit report none, so they can never burn.
 
 ## Evaluation
 
 `evaluate` is a pure function of the config, a clock, the quota snapshots and
-the held-out set; `mdrv-oc arbiter explain` prints exactly what it returns.
+the marks (held-out, down, burn); `mdrv-oc arbiter explain` prints exactly
+what it returns.
 
 Given the current time in the configured timezone:
 
@@ -206,11 +226,15 @@ Given the current time in the configured timezone:
    is at least `min_remaining`. A reading that reports no absolute value, or a
    different unit than `min_remaining` asks for, skips the check under
    `measure = auto` with a note, and fails under `measure = remaining`.
+   A provider that is burning (below) is judged as if its burn window passed.
 4. An `ok` provider is still not a target while it is _short_ (its primary
    window is projected to run dry within `min_eta_minutes` at the current burn
-   rate) or _held out_ (below).
-5. Pick the first eligible candidate in `order`. If none is eligible there is
-   no pick and nothing moves.
+   rate) or _held out_ (below) — neither applies to a provider that is
+   burning (below).
+5. Pick the first eligible candidate in `order`; when a candidate is burning,
+   the one of those whose window holds the most quota per hour left before
+   its reset (below). If none is eligible there is no pick and nothing
+   moves.
 
 A provider is "fresh" when its snapshot is not stale (younger than twice its
 interval), has no error, and has a `fetched_at_ms`.
@@ -224,6 +248,66 @@ held window either reads below `resume_pct` or has started a new cycle (its
 new reading says 94.9%, and the weekly Z.AI window (a hard constraint once
 the yearly plan ends on 2027-01-18) keeps the plan out until it actually
 resets.
+
+### Burn priority (use it or lose it)
+
+Quota that resets is quota lost. A provider whose window is about to refresh
+with most of it still unspent is worth using _now_, ahead of the order: a
+5-hour window at 30% used with an hour to go is 70% that will never come
+back. One rule per provider turns that on:
+
+```toml
+[arbiter.providers.zai-coding-plan.burn]
+window = "5h" # the window to use down
+hours = 1 # …while it resets within this many hours
+used_max_pct = 90 # …and it is under this much used when the burn starts
+```
+
+The daemon starts a burn when, on a fresh reading — one that is neither
+stale nor failed — the window's reset is within `hours` (the hour itself
+counts) and the window is strictly under `used_max_pct` used — and the
+provider is neither exhausted, at stop level, switched off nor marked down
+(an expired mark does not count). The mark remembers the reset it was
+entered against and is never re-checked against `used_max_pct`: the
+threshold is where a burn starts, not where it ends, so nothing flaps at
+the line. A burn lasts until
+
+- the window refreshes — the reset it was entered against has passed, or a
+  fresh reading shows the window on a different reset;
+- the provider is spent hard (exhausted, or at stop level) or the breaker
+  marks it down — it may burn again once that mark expires, if the window is
+  still close.
+
+A stale or failed reading neither starts nor ends a burn. Removing the rule
+— or the provider — drops the mark, and so does `arbiter reset
+--restore-config`.
+
+While a provider burns, in order of precedence:
+
+1. A manual choice is respected, as always.
+2. The breaker wins: a provider marked down is `spent`, burn or not.
+3. Burn outranks the schedule — the order, and its membership: a provider
+   the entry in force leaves out can be picked — and the soft limits on the
+   burn window: its `max_pct`/`min_remaining` (its own and the entry's
+   override), a held-out mark, and the _short_ projection. The provider's
+   _other_ windows still count: burning a 5-hour window does not spend a
+   weekly one past its cap.
+
+With several providers burning, the pick is the one whose window holds the
+most quota per hour left before its reset — percent left ÷ hours left, so it
+compares across providers and units — and at an exact tie the one first by
+id. The others fall through as usual (next by urgency, then the order), and a
+pick that is not a burn says so: `burn` is absent from `pick --json`. The
+patched agent defaults follow the burn like any pick, and the log line says
+which window: `agents build, plan → … (burn: 5h window)`. `arbiter status`
+lists the burns under `burn:`.
+
+`arbiter pick --at` reads the rules as they stand at that time, against the
+current readings and with no marks: it shows what _would_ start a burn then,
+not what the daemon is holding.
+
+This borrows the word from the burn _rate_ (`burn_pct_per_hour`, how fast a
+window is being used) and nothing else.
 
 ### Upstream failures (circuit breaker)
 
@@ -298,8 +382,9 @@ persists: with the arbiter stopped, the last pick remains the default.
 ### State and log
 
 - `<state>/mdrv-oc/arbiter.json`: per session the model seen, the model the
-  arbiter applied and when, `manual_until`; held-out providers; the last
-  patched model; the last decision. The guard's `guard.json` is unchanged.
+  arbiter applied and when, `manual_until`; held-out providers; burn marks;
+  the last patched model; the last decision. The guard's `guard.json` is
+  unchanged.
 - `<state>/mdrv-oc/arbiter.log`: one tab-separated line per action (`switch`,
   `manual`, `patch`, `held`, `released`), rotated at 512 KiB. `mdrv-oc daemon
   status` shows the last five.
@@ -321,21 +406,23 @@ unit whenever the spec can expose them:
 
 ## CLI
 
-- `mdrv-oc arbiter pick` — evaluate now (with the daemon's held-out and down
-  marks) and print the chosen `provider/model`; `-j` prints the full
-  `Decision`. Exit 0 with a pick, 5 without. This is the contract a Pi
-  extension consumes.
+- `mdrv-oc arbiter pick` — evaluate now (with the daemon's held-out, down
+  and burn marks) and print the chosen `provider/model`; `-j` prints the
+  full `Decision`, whose `burn` map holds the marks and whose pick names
+  the window it burns, when it does. Exit 0 with a pick, 5 without. This is
+  the contract a Pi extension consumes.
 - `mdrv-oc arbiter explain` — the same decision with every candidate's verdict,
   reasons and windows; the candidate chosen is `pick`, the next eligible ones
-  say how far down the order they are.
+  say how far down the order they are (burning ones: how far down the
+  urgency ranking).
 - `--at WHEN` on either — a dry run of the schedule at another time (`HH:MM`
   today or tomorrow if already past, `YYYY-MM-DD HH:MM`, RFC 3339). The
   readings are the current ones and the marks are ignored, so what changes is
-  the schedule and its thresholds.
+  the schedule, its thresholds, and whether a burn rule is within its hours.
 - `mdrv-oc arbiter status` — enabled or not, the entry in force, the pick,
-  each provider's health, the patched defaults, held-out providers,
-  providers marked down, tracked sessions (manual cooldowns included) and
-  the recent log.
+  each provider's health, the patched defaults, held-out providers, providers
+  burning, providers marked down, tracked sessions (manual cooldowns
+  included) and the recent log.
 - `mdrv-oc arbiter fail PROVIDER [--minutes N] [--reason TEXT] [--clear]` —
   take a provider out the moment its calls fail (see "Upstream failures");
   sessions on it are moved off and the pick skips it until the mark expires.
@@ -389,8 +476,11 @@ It is inert unless `[arbiter] enabled = true`.
    agent-facing `arbiter switch` command.
 3. ✅ Pi virtual-model extension (`arbiter/auto`) using the same `pick --json` —
    shipped in npi's daemon (`NPI_PROVIDER=arbiter`), the first real Pi consumer.
-4. Deferred past v0.6.0: Chinese public-holiday table for OpenKodo off-peak,
-   RouterPlus balance command plugin, history/audit views.
+4. ✅ Burn priority (v0.7.0): use a window down before it resets
+   (`[arbiter.providers.<id>.burn]`), above the order, below the breaker.
+5. Deferred: Chinese public-holiday table for OpenKodo off-peak, RouterPlus
+   balance command plugin, history/audit views.
+6. Next (v0.8.0): a Nushell TUI for the configuration — the arbiter above all.
 
 ## Testing
 
@@ -402,8 +492,13 @@ It is inert unless `[arbiter] enabled = true`.
   which day an overnight window belongs to), threshold overrides only in their
   entry, fallback order, absolute `min_remaining` and the cases a reading
   cannot support, no-credential, disabled, stale/failed/exhausted readings,
-  held-out and its release, short ETA, flagship-only providers.
+  held-out and its release, short ETA, flagship-only providers; burn
+  priority: the entry edges, what it outranks and what it does not (other
+  windows, the breaker, a hard stop), urgency ranking and ties, a pick that
+  is not a burn never claiming one.
 - Enforcement (`quota::arbiter::enforce`, against the mock server): hard and
   soft switches, notices, `min_stay_secs`, manual cooldown, guard routes
   counted as the arbiter's, subagent and unmanaged sessions left alone,
-  config patch dedupe and backoff, held-out state, log rotation, `reset`.
+  config patch dedupe and backoff, held-out state, burn marks (hold past the
+  threshold, end on refresh, the breaker, a hard spend, a removed rule; a
+  stale reading neither way), log rotation, `reset`.

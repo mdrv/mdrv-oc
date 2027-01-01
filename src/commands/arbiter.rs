@@ -20,10 +20,11 @@ use std::fmt::Write;
 use anyhow::Result;
 
 use mdrv_oc::Error;
-use mdrv_oc::config::Config;
+use mdrv_oc::config::{ArbiterConfig, Config};
 use mdrv_oc::quota::arbiter::enforce::{self, State};
 use mdrv_oc::quota::arbiter::{
-    Candidate, Clock, Decision, Down, Held, Pick, WindowView, evaluate_with,
+    BurnMark, Candidate, Clock, Decision, Down, Held, Pick, WindowView, burn_condition,
+    burn_urgency, evaluate_with,
 };
 use mdrv_oc::quota::format::{fmt_amount, fmt_pct};
 use mdrv_oc::quota::snapshot::QuotaSnapshot;
@@ -46,6 +47,7 @@ pub(crate) fn cmd_arbiter_pick(at: Option<&str>, out: Output) -> Result<i32> {
         &look.snapshots,
         &look.held,
         &look.down,
+        &look.burn,
     );
     out.emit(&decision, || {
         println!(
@@ -71,6 +73,7 @@ pub(crate) fn cmd_arbiter_explain(at: Option<&str>, out: Output) -> Result<i32> 
         &look.snapshots,
         &look.held,
         &look.down,
+        &look.burn,
     );
     out.emit(&decision, || {
         print!("{}", explain_text(&decision, &look.clock))
@@ -79,28 +82,32 @@ pub(crate) fn cmd_arbiter_explain(at: Option<&str>, out: Output) -> Result<i32> 
 }
 
 /// What a live decision is made from: the clock, the readings and the enforcement
-/// marks (held-out providers, down marks).
+/// marks (held-out providers, down marks, burn marks).
 struct Look {
     clock: Clock,
     snapshots: Vec<QuotaSnapshot>,
     held: BTreeMap<String, Held>,
     down: BTreeMap<String, Down>,
+    burn: BTreeMap<String, BurnMark>,
 }
 
 /// Refreshes what is due first; at another time than now, the marks are empty —
-/// a dry run of the schedule alone.
+/// a dry run of the policy alone. A burn rule is policy, not a mark: its entry
+/// condition is read at `at` against the readings as they are now.
 fn look(cfg: &Config, at: Option<&str>) -> Result<Look> {
     let snapshots = enforce::refresh(cfg)?;
     if let Some(text) = at {
         let at_ms = schedule::parse_due(Some(text), None, &jiff::ZonedDateTime::now())?;
         let mut clock = Clock::at(&cfg.arbiter, at_ms)?;
-        // The readings and marks are today's; only the schedule is read at `at`.
+        // The readings are today's; only the schedule is read at `at`.
         clock.reading_now_ms = schedule::now_ms();
+        let burn = burning_at(&cfg.arbiter, &snapshots, at_ms);
         return Ok(Look {
             clock,
             snapshots,
             held: BTreeMap::new(),
             down: BTreeMap::new(),
+            burn,
         });
     }
     let state = State::load()?;
@@ -109,7 +116,26 @@ fn look(cfg: &Config, at: Option<&str>) -> Result<Look> {
         snapshots,
         held: state.held,
         down: state.down,
+        burn: state.burn,
     })
+}
+
+/// The burn marks a dry run is made under: every rule whose entry condition
+/// holds at `at_ms` against the readings as they are now.
+fn burning_at(
+    arbiter: &ArbiterConfig,
+    snapshots: &[QuotaSnapshot],
+    at_ms: i64,
+) -> BTreeMap<String, BurnMark> {
+    arbiter
+        .providers
+        .iter()
+        .filter_map(|(id, prov)| {
+            let rule = prov.burn.as_ref()?;
+            let snap = snapshots.iter().find(|s| &s.provider == id)?;
+            Some((id.clone(), burn_condition(rule, snap, at_ms)?))
+        })
+        .collect()
 }
 
 /// `arbiter explain` in text: the time and schedule, the order, the pick,
@@ -148,13 +174,30 @@ pub(crate) fn explain_text(d: &Decision, clock: &Clock) -> String {
 }
 
 /// Where a candidate stands: the one chosen, or how far down the order it
-/// is — `None` when it is not a target at all.
+/// is — `None` when it is not a target at all. Burning candidates rank
+/// among themselves by urgency, not by the order.
 fn standing(c: &Candidate, d: &Decision) -> Option<String> {
     if d.pick.as_ref().is_some_and(|p| p.provider == c.provider) {
         return Some("pick".to_owned());
     }
     if !c.eligible {
         return None;
+    }
+    if c.burn.is_some() {
+        let urgency = burn_urgency(c, &d.burn, d.at_ms);
+        let ahead = d
+            .candidates
+            .iter()
+            .filter(|other| {
+                if other.provider == c.provider || !other.eligible || other.burn.is_none() {
+                    return false;
+                }
+                // The pick's own order: urgency, then the lower id.
+                let theirs = burn_urgency(other, &d.burn, d.at_ms);
+                theirs > urgency || (theirs == urgency && other.provider < c.provider)
+            })
+            .count();
+        return Some(format!("{} burn choice", ordinal(ahead + 1)));
     }
     let ahead = d
         .candidates
@@ -181,6 +224,9 @@ fn candidate_block(c: &Candidate, d: &Decision, clock: &Clock) -> String {
     tags.extend(standing(c, d));
     if c.held {
         tags.push("held out".to_owned());
+    }
+    if let Some(window) = &c.burn {
+        tags.push(format!("burning {window}"));
     }
     if c.short {
         tags.push("about to run dry".to_owned());
@@ -276,6 +322,7 @@ pub(crate) fn cmd_arbiter_status(out: Output) -> Result<()> {
         &look.snapshots,
         &state.held,
         &state.down,
+        &state.burn,
     );
     let log = enforce::read_log(5);
 
@@ -319,6 +366,7 @@ fn status_json(
         "sessions": sessions,
         "held": state.held,
         "down": state.down,
+        "burn": state.burn,
         "last_tick": state.last,
         "log": log.iter().map(|(time, action, session, detail)| serde_json::json!({
             "time": time,
@@ -372,6 +420,9 @@ pub(crate) fn status_text(
         notes.extend(standing(candidate, d));
         if candidate.held {
             notes.push("held out".to_owned());
+        }
+        if let Some(window) = &candidate.burn {
+            notes.push(format!("burning {window}"));
         }
         if candidate.short {
             notes.push("about to run dry".to_owned());
@@ -448,6 +499,21 @@ pub(crate) fn status_text(
                 "  {provider}  since {}  ({})",
                 clock.stamp(held.since_ms).unwrap_or_default(),
                 windows.join(", ")
+            );
+        }
+    }
+
+    if state.burn.is_empty() {
+        out.push_str("burn: none\n");
+    } else {
+        out.push_str("burn:\n");
+        for (provider, mark) in &state.burn {
+            let _ = writeln!(
+                out,
+                "  {provider}  {} window, resets {}  (since {})",
+                mark.window,
+                clock.stamp(mark.reset_at_ms).unwrap_or_default(),
+                clock.stamp(mark.entered_at_ms).unwrap_or_default()
             );
         }
     }
@@ -734,7 +800,9 @@ mod tests {
                 provider: "zaleris".into(),
                 switch_provider: "zaleris".into(),
                 model: "deepseek-v4.1-flash-1214".into(),
+                burn: None,
             }),
+            burn: BTreeMap::new(),
             candidates: vec![
                 Candidate {
                     provider: "openkodo".into(),
@@ -743,6 +811,7 @@ mod tests {
                     health: Health::Ok,
                     short: false,
                     held: false,
+                    burn: None,
                     eligible: true,
                     rank: Some(2),
                     reasons: Vec::new(),
@@ -755,6 +824,7 @@ mod tests {
                     health: Health::Spent,
                     short: false,
                     held: true,
+                    burn: None,
                     eligible: false,
                     rank: Some(1),
                     reasons: vec!["held out since 2027-01-01 22:41: it crossed a limit".into()],
@@ -767,6 +837,7 @@ mod tests {
                     health: Health::Ok,
                     short: false,
                     held: false,
+                    burn: None,
                     eligible: true,
                     rank: Some(0),
                     reasons: Vec::new(),
@@ -900,15 +971,16 @@ mod tests {
              zaleris/deepseek-v4.1-flash-1214  (patched 2027-01-01 22:59)"
         );
         assert_eq!(lines[6], "held out: none");
-        assert_eq!(lines[7], "down: none");
-        assert_eq!(lines[8], "sessions:");
+        assert_eq!(lines[7], "burn: none");
+        assert_eq!(lines[8], "down: none");
+        assert_eq!(lines[9], "sessions:");
         assert_eq!(
-            lines[9],
+            lines[10],
             "  ses_1  routerplus/deepseek-v4.1-flash-1214  (manual until 2027-01-01 23:30)"
         );
-        assert_eq!(lines[10], "recent (last 1):");
-        assert_eq!(lines[11], "  2027-01-01 22:58  manual   ses_1  a → b");
-        assert_eq!(lines.len(), 12);
+        assert_eq!(lines[11], "recent (last 1):");
+        assert_eq!(lines[12], "  2027-01-01 22:58  manual   ses_1  a → b");
+        assert_eq!(lines.len(), 13);
     }
 
     #[test]
@@ -933,6 +1005,96 @@ mod tests {
         );
         let after = text.lines().position(|line| line == back).unwrap() + 1;
         assert_eq!(text.lines().nth(after), Some("held out: none"));
+    }
+
+    #[test]
+    fn status_and_explain_name_what_is_burning() {
+        let cfg = Config::parse(
+            "[arbiter]\nenabled = false\ntimezone = \"Asia/Jakarta\"\n",
+            std::path::Path::new("/nowhere/config.toml"),
+        )
+        .unwrap();
+        let clock = Clock::at(&cfg.arbiter, NOW).unwrap();
+        let mut state = State::default();
+        state.burn.insert(
+            "zaleris".into(),
+            BurnMark {
+                window: "daily".into(),
+                reset_at_ms: NOW + 6 * 3_600_000,
+                entered_at_ms: NOW - 60_000,
+            },
+        );
+        let mut d = decision();
+        d.candidates[0].burn = Some("5h".into());
+        d.candidates[2].burn = Some("daily".into());
+        d.burn = state.burn.clone();
+        d.burn.insert(
+            "openkodo".into(),
+            BurnMark {
+                window: "5h".into(),
+                reset_at_ms: NOW + 48 * 3_600_000,
+                entered_at_ms: NOW,
+            },
+        );
+        // 37.5% over six hours burns before 90% over two days.
+        let text = status_text(&cfg, &clock, &state, &d, &[]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[2],
+            "  openkodo         ok       2nd burn choice · burning 5h"
+        );
+        assert_eq!(lines[4], "  zaleris          ok       pick · burning daily");
+        assert_eq!(lines[7], "burn:");
+        assert_eq!(
+            lines[8],
+            "  zaleris  daily window, resets 2027-01-02 05:00  (since 2027-01-01 22:59)"
+        );
+        assert_eq!(lines[9], "down: none");
+
+        let text = explain_text(&d, &clock);
+        assert!(text.contains("zaleris — ok, pick, burning daily"), "{text}");
+        assert!(
+            text.contains("openkodo — ok, 2nd burn choice, burning 5h"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_dry_run_reads_the_burn_rules_at_that_time() {
+        use mdrv_oc::quota::snapshot::{Level, QuotaSnapshot, WindowStat};
+
+        let cfg = Config::parse(
+            "[arbiter]\ntimezone = \"Asia/Jakarta\"\n\n[arbiter.providers.zaleris.burn]\nwindow = \
+             \"daily\"\nhours = 12\nused_max_pct = 80\n",
+            std::path::Path::new("/nowhere/config.toml"),
+        )
+        .unwrap();
+        let mut snap = QuotaSnapshot::empty("zaleris", "zaleris");
+        snap.fetched_at_ms = Some(NOW - 60_000);
+        snap.stale = false;
+        snap.windows.push(WindowStat {
+            name: "daily".into(),
+            used_pct: 30.0,
+            used: None,
+            limit: None,
+            remaining: None,
+            unit: None,
+            resets_at_ms: Some(NOW + 8 * 3_600_000),
+            primary: true,
+            level: Level::Ok,
+        });
+        snap.level = Level::Ok;
+        let snaps = [snap];
+        // Eight hours before the reset: within the rule's twelve.
+        let burn = burning_at(&cfg.arbiter, &snaps, NOW);
+        assert_eq!(burn["zaleris"].window, "daily");
+        assert_eq!(burn["zaleris"].entered_at_ms, NOW);
+        // Read thirteen hours before it: not yet. Over the threshold: not
+        // at all.
+        assert!(burning_at(&cfg.arbiter, &snaps, NOW - 5 * 3_600_000).is_empty());
+        let mut over = snaps.clone();
+        over[0].windows[0].used_pct = 80.0;
+        assert!(burning_at(&cfg.arbiter, &over, NOW).is_empty());
     }
 
     #[test]

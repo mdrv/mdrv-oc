@@ -12,7 +12,9 @@
 //   per candidate: health  (ok | spent | unknown | off)
 //                  target? (healthy, in the order, not held out, not about
 //                           to run dry)
-//   ──▶ the first eligible candidate in order is the pick
+//   ──▶ a burn rule that fired outranks the order — its window resets
+//                           soon and would expire unused; else the first
+//                           eligible candidate in order is the pick
 //
 // Health decides what happens to sessions already on the provider:
 //
@@ -31,7 +33,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    Amount, ArbiterConfig, ArbiterProvider, Measure, ModelRule, ModelTier, ScheduleEntry, Weekday,
+    Amount, ArbiterConfig, ArbiterProvider, BurnRule, Measure, ModelRule, ModelTier, ScheduleEntry,
+    Weekday,
 };
 use crate::error::{Error, Result};
 
@@ -105,6 +108,10 @@ pub struct Candidate {
     /// Held out since crossing a limit, until its windows recover.
     #[serde(default)]
     pub held: bool,
+    /// Burn priority active: this window's quota is being used down
+    /// before its reset. The window name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn: Option<String>,
     /// The pick.
     pub eligible: bool,
     /// Position in the order in force; absent when the entry leaves the
@@ -124,6 +131,9 @@ pub struct Pick {
     pub provider: String,
     pub switch_provider: String,
     pub model: String,
+    /// Set when the pick came from a burn rule: the window being burned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn: Option<String>,
 }
 
 impl Pick {
@@ -139,6 +149,7 @@ impl From<&Candidate> for Pick {
             provider: c.provider.clone(),
             switch_provider: c.switch_provider.clone(),
             model: c.model.clone().unwrap_or_default(),
+            burn: c.burn.clone(),
         }
     }
 }
@@ -160,6 +171,9 @@ pub struct Decision {
     pub order: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick: Option<Pick>,
+    /// The burn marks the decision was made under, by quota id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub burn: BTreeMap<String, BurnMark>,
     pub candidates: Vec<Candidate>,
 }
 
@@ -208,6 +222,45 @@ pub struct Down {
     pub at_ms: i64,
     pub until_ms: i64,
     pub reason: String,
+}
+
+/// An active burn priority: the rule fired when the window still had
+/// quota left and its reset was close. The mark survives until the
+/// window refreshes or the provider is spent hard — the used percent is
+/// not re-checked each tick, so a window the burning itself pushes past
+/// the threshold keeps burning (no flapping at the line).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurnMark {
+    /// The window being burned.
+    pub window: String,
+    /// The reset the entry was made against: a different reset means the
+    /// window refreshed.
+    pub reset_at_ms: i64,
+    pub entered_at_ms: i64,
+}
+
+/// The burn rule's entry condition against a fresh reading — one that is
+/// neither stale nor failed, on a provider that is neither exhausted nor
+/// stopped: the window resets within the rule's hours — and has not reset
+/// yet — and is still under the rule's used percent.
+pub fn burn_condition(rule: &BurnRule, snap: &QuotaSnapshot, now: i64) -> Option<BurnMark> {
+    if snap.stale || snap.error.is_some() || snap.exhausted || snap.level == Level::Stop {
+        return None;
+    }
+    let w = snap.windows.iter().find(|w| w.name == rule.window)?;
+    let reset = w.resets_at_ms?;
+    let left = reset.checked_sub(now)?;
+    if left <= 0 || left as f64 > rule.hours * 3_600_000.0 {
+        return None;
+    }
+    if w.used_pct >= rule.used_max_pct {
+        return None;
+    }
+    Some(BurnMark {
+        window: rule.window.clone(),
+        reset_at_ms: reset,
+        entered_at_ms: now,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -492,17 +545,26 @@ pub fn evaluate(
     snapshots: &[QuotaSnapshot],
     held: &BTreeMap<String, Held>,
 ) -> Decision {
-    evaluate_with(cfg, clock, snapshots, held, &BTreeMap::new())
+    evaluate_with(
+        cfg,
+        clock,
+        snapshots,
+        held,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
 }
 
-/// `evaluate` plus the circuit breaker: a provider marked down is out
-/// regardless of what its usage says, until its mark expires.
+/// `evaluate` plus the enforcement marks: a provider marked down is out
+/// regardless of what its usage says, until its mark expires; a provider
+/// under a burn mark outranks the order while its window is still there.
 pub fn evaluate_with(
     cfg: &ArbiterConfig,
     clock: &Clock,
     snapshots: &[QuotaSnapshot],
     held: &BTreeMap<String, Held>,
     down: &BTreeMap<String, Down>,
+    burn: &BTreeMap<String, BurnMark>,
 ) -> Decision {
     let entry = schedule_at(cfg, clock);
     let order = order_at(cfg, entry);
@@ -511,7 +573,16 @@ pub fn evaluate_with(
         .iter()
         .map(|(id, prov)| {
             let snap = snapshots.iter().find(|s| s.provider == *id);
-            let mut c = judge(id, prov, snap, cfg, entry, clock);
+            let mark = burn.get(id);
+            let mut c = judge(
+                id,
+                prov,
+                snap,
+                cfg,
+                entry,
+                clock,
+                mark.map(|m| m.window.as_str()),
+            );
             // Its calls are failing: out, whatever the usage says. A
             // provider that is off stays off — that reason is the more
             // specific one, and both keep sessions away.
@@ -527,8 +598,10 @@ pub fn evaluate_with(
                 ));
             }
             // The windows read fine again, but the provider only crossed a
-            // limit moments ago: it stays out until they recover.
+            // limit moments ago: it stays out until they recover — unless
+            // it is burning: using the rest down is the point then.
             if c.health == Health::Ok
+                && mark.is_none()
                 && let Some(h) = held.get(id)
                 && held_out(h, snap, cfg.resume_pct)
             {
@@ -541,21 +614,50 @@ pub fn evaluate_with(
                     fmt_pct(cfg.resume_pct)
                 ));
             }
+            // Burn priority: the window is being used down before it
+            // resets — above the order and the soft limits, below the
+            // breaker (a provider marked down above is already Spent).
+            if let Some(m) = mark
+                && c.health == Health::Ok
+            {
+                c.burn = Some(m.window.clone());
+                let used = c
+                    .windows
+                    .iter()
+                    .find(|w| w.name == m.window)
+                    .map(|w| fmt_pct(w.used_pct))
+                    .unwrap_or_default();
+                c.reasons.push(format!(
+                    "burn priority: the {} window resets {} ({} used) — using the rest down first",
+                    m.window,
+                    clock.stamp(m.reset_at_ms).unwrap_or_default(),
+                    used
+                ));
+            }
             c.rank = order.iter().position(|o| o == id);
-            if c.health == Health::Ok && c.rank.is_none() {
+            if c.health == Health::Ok && c.rank.is_none() && mark.is_none() {
                 c.reasons
                     .push("not in the order of the schedule entry in force".into());
             }
-            c.eligible =
-                c.health == Health::Ok && c.rank.is_some() && !c.short && c.model.is_some();
+            c.eligible = c.health == Health::Ok
+                && (c.rank.is_some() || mark.is_some())
+                && !c.short
+                && c.model.is_some();
             c
         })
         .collect();
     candidates.sort_by(|a, b| a.provider.cmp(&b.provider));
-    let pick = order
-        .iter()
-        .find_map(|id| candidates.iter().find(|c| &c.provider == id && c.eligible))
-        .map(Pick::from);
+    // Burn priority first: of the eligible burning candidates, the one
+    // whose window holds the most quota per hour left before its reset —
+    // the one that loses the most per hour it is not used. Else the order.
+    let pick = burn_pick(&candidates, burn, clock.at_ms)
+        .map(Pick::from)
+        .or_else(|| {
+            order
+                .iter()
+                .find_map(|id| candidates.iter().find(|c| &c.provider == id && c.eligible))
+                .map(Pick::from)
+        });
     Decision {
         at_ms: clock.at_ms,
         local_time: clock.iso.clone(),
@@ -564,8 +666,41 @@ pub fn evaluate_with(
         window: entry.map(describe_entry),
         order,
         pick,
+        burn: burn.clone(),
         candidates,
     }
+}
+
+/// The eligible burning candidate with the highest urgency, if any.
+fn burn_pick<'a>(
+    candidates: &'a [Candidate],
+    burn: &BTreeMap<String, BurnMark>,
+    now: i64,
+) -> Option<&'a Candidate> {
+    candidates
+        .iter()
+        .filter(|c| c.eligible && c.burn.is_some())
+        .max_by(|a, b| {
+            burn_urgency(a, burn, now)
+                .partial_cmp(&burn_urgency(b, burn, now))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.provider.cmp(&a.provider))
+        })
+}
+
+/// How much quota a burning window still holds, per hour left before its
+/// reset (percent-points an hour): the more, the more it loses per hour
+/// it is not used.
+pub fn burn_urgency(c: &Candidate, burn: &BTreeMap<String, BurnMark>, now: i64) -> f64 {
+    let Some(mark) = burn.get(&c.provider) else {
+        return 0.0;
+    };
+    let Some(w) = c.windows.iter().find(|w| w.name == mark.window) else {
+        return 0.0;
+    };
+    let left = (100.0 - w.used_pct).clamp(0.0, 100.0);
+    let hours = ((mark.reset_at_ms - now).max(0) as f64 / 3_600_000.0).max(1.0 / 60.0);
+    left / hours
 }
 
 fn judge(
@@ -575,6 +710,7 @@ fn judge(
     cfg: &ArbiterConfig,
     entry: Option<&ScheduleEntry>,
     clock: &Clock,
+    burn_window: Option<&str>,
 ) -> Candidate {
     let mut c = Candidate {
         provider: id.to_owned(),
@@ -583,6 +719,7 @@ fn judge(
         health: Health::Ok,
         short: false,
         held: false,
+        burn: None,
         eligible: false,
         rank: None,
         reasons: Vec::new(),
@@ -635,13 +772,19 @@ fn judge(
             for w in &snap.windows {
                 let limits = limits_for(cfg, entry, id, &w.name);
                 let (view, why) = check_window(w, limits);
-                if let Some(why) = why {
+                // The window a burn rule is using down is over its limits
+                // on purpose: that does not take the provider out.
+                if let Some(why) = why.filter(|_| burn_window != Some(w.name.as_str())) {
                     crossed.push(format!("window {}: {}", w.name, why));
                 }
                 c.windows.push(view);
             }
             if crossed.is_empty() {
-                if let Some(reason) = short_reason(snap, cfg, clock.reading_now_ms) {
+                // Nor does driving the ETA under the minimum: that is the
+                // point of burning.
+                if burn_window.is_none()
+                    && let Some(reason) = short_reason(snap, cfg, clock.reading_now_ms)
+                {
                     c.short = true;
                     c.reasons.push(reason);
                 }
@@ -929,6 +1072,407 @@ order = ["openkodo", "routerplus"]
             .unwrap_or_default()
     }
 
+    // Burn priority --------------------------------------------------------
+
+    const HOUR: i64 = 3_600_000;
+    const MIN: i64 = 60_000;
+    const BURN_ZAI: &str = r#"
+[arbiter.providers.zai-coding-plan.burn]
+window = "5h"
+hours = 1
+used_max_pct = 90
+"#;
+
+    /// `snap`, with every window resetting `hours` from now.
+    fn resets_in(mut s: QuotaSnapshot, hours: f64) -> QuotaSnapshot {
+        let ms = NOW + (hours * HOUR as f64) as i64;
+        for w in &mut s.windows {
+            w.resets_at_ms = Some(ms);
+        }
+        s
+    }
+
+    fn mark(window: &str, hours: f64) -> BurnMark {
+        BurnMark {
+            window: window.into(),
+            reset_at_ms: NOW + (hours * HOUR as f64) as i64,
+            entered_at_ms: NOW,
+        }
+    }
+
+    fn burning(provider: &str, window: &str, hours: f64) -> BTreeMap<String, BurnMark> {
+        BTreeMap::from([(provider.to_owned(), mark(window, hours))])
+    }
+
+    /// No marks at all: `(held, down)`.
+    fn no_marks() -> (BTreeMap<String, Held>, BTreeMap<String, Down>) {
+        (BTreeMap::new(), BTreeMap::new())
+    }
+
+    #[test]
+    fn a_failed_reading_does_not_meet_the_burn_condition() {
+        let rule = full(BURN_ZAI).providers["zai-coding-plan"]
+            .burn
+            .clone()
+            .unwrap();
+        let mut s = resets_in(snap("zai-coding-plan", &[("5h", 40.0)]), 0.5);
+        assert!(burn_condition(&rule, &s, NOW).is_some());
+        // Young enough not to be stale — but it failed.
+        s.error = Some("502 Bad Gateway".into());
+        assert!(burn_condition(&rule, &s, NOW).is_none());
+    }
+
+    #[test]
+    fn burn_enters_only_near_the_reset_and_under_the_threshold() {
+        let rule = full(BURN_ZAI).providers["zai-coding-plan"]
+            .burn
+            .clone()
+            .unwrap();
+        let reading = |pct: f64, reset: Option<i64>| {
+            let mut s = snap("zai-coding-plan", &[("5h", pct)]);
+            s.windows[0].resets_at_ms = reset;
+            s
+        };
+        let entered = burn_condition(&rule, &reading(40.0, Some(NOW + 30 * MIN)), NOW).unwrap();
+        assert_eq!(
+            entered,
+            BurnMark {
+                window: "5h".into(),
+                reset_at_ms: NOW + 30 * MIN,
+                entered_at_ms: NOW,
+            }
+        );
+        // The edges: the hour itself is within it; a minute past is not.
+        assert!(burn_condition(&rule, &reading(40.0, Some(NOW + HOUR)), NOW).is_some());
+        assert!(burn_condition(&rule, &reading(40.0, Some(NOW + HOUR + 1)), NOW).is_none());
+        // A reset that already passed, or none reported: nothing to burn.
+        assert!(burn_condition(&rule, &reading(40.0, Some(NOW)), NOW).is_none());
+        assert!(burn_condition(&rule, &reading(40.0, None), NOW).is_none());
+        // Strictly under the threshold.
+        assert!(burn_condition(&rule, &reading(89.9, Some(NOW + MIN)), NOW).is_some());
+        assert!(burn_condition(&rule, &reading(90.0, Some(NOW + MIN)), NOW).is_none());
+        // The rule names a window the reading does not have.
+        let other = snap("zai-coding-plan", &[("7d", 10.0)]);
+        assert!(burn_condition(&rule, &other, NOW).is_none());
+        // A reading not to be trusted, or a provider with nothing left.
+        let mut stale = reading(10.0, Some(NOW + MIN));
+        stale.stale = true;
+        assert!(burn_condition(&rule, &stale, NOW).is_none());
+        let mut gone = reading(10.0, Some(NOW + MIN));
+        gone.exhausted = true;
+        assert!(burn_condition(&rule, &gone, NOW).is_none());
+        let mut stopped = reading(10.0, Some(NOW + MIN));
+        stopped.level = Level::Stop;
+        assert!(burn_condition(&rule, &stopped, NOW).is_none());
+    }
+
+    #[test]
+    fn a_burning_provider_outranks_the_order() {
+        let cfg = full(
+            "[arbiter.providers.openkodo.burn]\nwindow = \"7d\"\nhours = 48\nused_max_pct = 80\n",
+        );
+        let snaps = vec![
+            snap("zai-coding-plan", &[("5h", 40.0)]),
+            snap("zaleris", &[("daily", 20.0)]),
+            resets_in(snap("openkodo", &[("5h", 30.0), ("7d", 50.0)]), 24.0),
+        ];
+        let (no_held, no_down) = no_marks();
+        let burn = burning("openkodo", "7d", 24.0);
+        // Third in the day order.
+        assert_eq!(
+            picked(&evaluate(&cfg, &at("10:00"), &snaps, &no_held)),
+            "zai-coding-sleev/glm-5.3-flash"
+        );
+        // First by burn: the mark, not the rule, is what the policy reads.
+        let d = evaluate_with(&cfg, &at("10:00"), &snaps, &no_held, &no_down, &burn);
+        assert_eq!(picked(&d), "openkodo/deepseek-v4.1-flash-1214");
+        assert_eq!(d.pick.as_ref().unwrap().burn.as_deref(), Some("7d"));
+        assert_eq!(d.burn, burn);
+        let why = reasons(&d, "openkodo").join("\n");
+        assert!(
+            why.starts_with("burn priority: the 7d window resets ") && why.contains("% used)"),
+            "{why}"
+        );
+        // The others keep their place in the order.
+        let zai = d.candidate("zai-coding-plan").unwrap();
+        assert_eq!((zai.rank, zai.burn.clone()), (Some(0), None));
+        assert!(zai.eligible);
+    }
+
+    #[test]
+    fn burning_waives_the_soft_limits_not_the_breaker() {
+        let cfg = full(
+            "[arbiter.providers.zaleris.burn]\nwindow = \"daily\"\nhours = 12\nused_max_pct = 80\n",
+        );
+        // The evening entry caps zaleris' daily window at 80%, and it is
+        // about to run dry: spent — though first in the evening order.
+        let mut over = resets_in(snap("zaleris", &[("daily", 85.0)]), 6.0);
+        over.eta_ms = Some(NOW + 5 * MIN);
+        let snaps = vec![snap("zai-coding-plan", &[("5h", 40.0)]), over.clone()];
+        let (no_held, no_down) = no_marks();
+        let burn = burning("zaleris", "daily", 6.0);
+
+        let plain = evaluate(&cfg, &at("18:00"), &snaps, &no_held);
+        assert_eq!(plain.candidate("zaleris").unwrap().health, Health::Spent);
+        assert!(
+            reasons(&plain, "zaleris")
+                .iter()
+                .any(|r| r.starts_with("window daily: "))
+        );
+
+        // Burning: over the cap and nearly dry, still the pick.
+        let d = evaluate_with(&cfg, &at("18:00"), &snaps, &no_held, &no_down, &burn);
+        let zaleris = d.candidate("zaleris").unwrap();
+        assert_eq!(zaleris.health, Health::Ok);
+        assert!(!zaleris.short && zaleris.eligible);
+        assert_eq!(picked(&d), "zaleris/deepseek-v4.1-flash-1214");
+
+        // Held out from an earlier crossing of the same window — read at
+        // 85% in the day schedule: under the 95% cap, but not recovered to
+        // resume_pct, so still out. Unless it is burning.
+        let held = BTreeMap::from([(
+            "zaleris".to_owned(),
+            Held {
+                since_ms: NOW - MIN,
+                windows: vec![HeldWindow {
+                    name: "daily".into(),
+                    resets_at_ms: Some(NOW + 6 * HOUR),
+                }],
+            },
+        )]);
+        let d = evaluate_with(
+            &cfg,
+            &at("10:00"),
+            &snaps,
+            &held,
+            &no_down,
+            &BTreeMap::new(),
+        );
+        assert!(d.candidate("zaleris").unwrap().held);
+        assert_eq!(picked(&d), "zai-coding-sleev/glm-5.3-flash");
+        let d = evaluate_with(&cfg, &at("10:00"), &snaps, &held, &no_down, &burn);
+        assert!(!d.candidate("zaleris").unwrap().held);
+        assert_eq!(picked(&d), "zaleris/deepseek-v4.1-flash-1214");
+
+        // Another window over its limit still takes the provider out.
+        let other = resets_in(snap("zaleris", &[("daily", 50.0), ("5h", 99.0)]), 6.0);
+        let d = evaluate_with(
+            &cfg,
+            &at("18:00"),
+            &[snap("zai-coding-plan", &[("5h", 40.0)]), other],
+            &no_held,
+            &no_down,
+            &burn,
+        );
+        assert_eq!(d.candidate("zaleris").unwrap().health, Health::Spent);
+        assert!(
+            reasons(&d, "zaleris")
+                .iter()
+                .any(|r| r.starts_with("window 5h: "))
+        );
+        assert_eq!(picked(&d), "zai-coding-sleev/glm-5.3-flash");
+
+        // So does the breaker.
+        let down = BTreeMap::from([(
+            "zaleris".to_owned(),
+            Down {
+                at_ms: NOW,
+                until_ms: NOW + 10 * MIN,
+                reason: "429s".into(),
+            },
+        )]);
+        let d = evaluate_with(&cfg, &at("18:00"), &snaps, &no_held, &down, &burn);
+        let zaleris = d.candidate("zaleris").unwrap();
+        assert_eq!(
+            (zaleris.health, zaleris.burn.clone()),
+            (Health::Spent, None)
+        );
+        assert_eq!(picked(&d), "zai-coding-sleev/glm-5.3-flash");
+
+        // And a provider with nothing left.
+        let mut gone = over.clone();
+        gone.exhausted = true;
+        let d = evaluate_with(&cfg, &at("18:00"), &[gone], &no_held, &no_down, &burn);
+        assert_eq!(d.candidate("zaleris").unwrap().health, Health::Spent);
+        assert_eq!(d.pick, None);
+    }
+
+    #[test]
+    fn burn_candidates_rank_by_urgency_and_fall_through_to_the_order() {
+        let cfg = full(
+            "[arbiter.providers.zai-coding-plan.burn]\nwindow = \"5h\"\nhours = 1\nused_max_pct = \
+             90\n\n[arbiter.providers.zaleris.burn]\nwindow = \"daily\"\nhours = \
+             12\nused_max_pct = 80\n\n[arbiter.providers.openkodo.burn]\nwindow = \
+             \"7d\"\nhours = 48\nused_max_pct = 80\n",
+        );
+        // Percent left per hour before the reset: zaleris 90, zai 20,
+        // openkodo 2.
+        let zai = || resets_in(snap("zai-coding-plan", &[("5h", 80.0)]), 1.0);
+        let zaleris = || resets_in(snap("zaleris", &[("daily", 10.0)]), 1.0);
+        let kodo = || resets_in(snap("openkodo", &[("7d", 0.0)]), 48.0);
+        let router = || snap("routerplus", &[("pass", 0.0)]);
+        let mut burn = BTreeMap::from([
+            ("zai-coding-plan".to_owned(), mark("5h", 1.0)),
+            ("zaleris".to_owned(), mark("daily", 1.0)),
+            ("openkodo".to_owned(), mark("7d", 48.0)),
+        ]);
+        let (no_held, no_down) = no_marks();
+
+        // zai is first in the day order; zaleris burns first — more left
+        // per hour.
+        let d = evaluate_with(
+            &cfg,
+            &at("10:00"),
+            &[zai(), zaleris(), kodo(), router()],
+            &no_held,
+            &no_down,
+            &burn,
+        );
+        assert_eq!(picked(&d), "zaleris/deepseek-v4.1-flash-1214");
+
+        // Zaleris marked down: the next by urgency, not by order.
+        let down = BTreeMap::from([(
+            "zaleris".to_owned(),
+            Down {
+                at_ms: NOW,
+                until_ms: NOW + 10 * MIN,
+                reason: "429s".into(),
+            },
+        )]);
+        let d = evaluate_with(
+            &cfg,
+            &at("10:00"),
+            &[zai(), zaleris(), kodo(), router()],
+            &no_held,
+            &down,
+            &burn,
+        );
+        assert_eq!(picked(&d), "zai-coding-sleev/glm-5.3-flash");
+
+        // Zaleris down, zai spent hard: openkodo, still by burn.
+        let mut gone = zai();
+        gone.exhausted = true;
+        let d = evaluate_with(
+            &cfg,
+            &at("10:00"),
+            &[gone.clone(), zaleris(), kodo(), router()],
+            &no_held,
+            &down,
+            &burn,
+        );
+        assert_eq!(picked(&d), "openkodo/deepseek-v4.1-flash-1214");
+        assert_eq!(d.pick.unwrap().burn.as_deref(), Some("7d"));
+
+        // Nothing left that burns: the order, as before — and the pick
+        // does not claim a burn.
+        burn.remove("openkodo");
+        let d = evaluate_with(
+            &cfg,
+            &at("10:00"),
+            &[gone, zaleris(), kodo(), router()],
+            &no_held,
+            &down,
+            &burn,
+        );
+        assert_eq!(picked(&d), "openkodo/deepseek-v4.1-flash-1214");
+        assert_eq!(d.pick.unwrap().burn, None);
+    }
+
+    #[test]
+    fn equal_urgency_goes_to_the_provider_first_by_name() {
+        let cfg = full(
+            "[arbiter.providers.zaleris.burn]\nwindow = \"daily\"\nhours = 24\nused_max_pct = \
+             80\n\n[arbiter.providers.routerplus.burn]\nwindow = \"pass\"\nhours = \
+             72\nused_max_pct = 80\n",
+        );
+        // The same amount left, the same time left: routerplus is behind
+        // zaleris in the order, but first by name.
+        let snaps = vec![
+            snap("zai-coding-plan", &[("5h", 40.0)]),
+            resets_in(snap("zaleris", &[("daily", 60.0)]), 24.0),
+            resets_in(snap("routerplus", &[("pass", 60.0)]), 24.0),
+        ];
+        let burn = BTreeMap::from([
+            ("zaleris".to_owned(), mark("daily", 24.0)),
+            ("routerplus".to_owned(), mark("pass", 24.0)),
+        ]);
+        let d = evaluate_with(
+            &cfg,
+            &at("10:00"),
+            &snaps,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &burn,
+        );
+        assert_eq!(picked(&d), "routerplus/deepseek/deepseek-v4.1-flash-1214");
+    }
+
+    #[test]
+    fn burning_brings_a_provider_in_that_the_order_leaves_out() {
+        let cfg = full(BURN_ZAI);
+        // The weekend order has only openkodo and routerplus.
+        let snaps = vec![
+            resets_in(snap("zai-coding-plan", &[("5h", 40.0)]), 0.5),
+            snap("openkodo", &[("5h", 10.0)]),
+        ];
+        let sat = clock(10 * 60, Weekday::Sat);
+        let (no_held, no_down) = no_marks();
+        let plain = evaluate(&cfg, &sat, &snaps, &no_held);
+        assert_eq!(picked(&plain), "openkodo/deepseek-v4.1-flash-1214");
+        assert!(
+            reasons(&plain, "zai-coding-plan")
+                .iter()
+                .any(|r| r.contains("not in the order"))
+        );
+        let d = evaluate_with(
+            &cfg,
+            &sat,
+            &snaps,
+            &no_held,
+            &no_down,
+            &burning("zai-coding-plan", "5h", 0.5),
+        );
+        assert_eq!(picked(&d), "zai-coding-sleev/glm-5.3-flash");
+        assert!(
+            reasons(&d, "zai-coding-plan")
+                .iter()
+                .all(|r| !r.contains("not in the order"))
+        );
+    }
+
+    #[test]
+    fn the_decision_says_what_it_burns_only_when_it_burns() {
+        let snaps = vec![snap("zai-coding-plan", &[("5h", 40.0)])];
+        let (no_held, no_down) = no_marks();
+        let plain =
+            serde_json::to_value(evaluate(&full(""), &at("10:00"), &snaps, &no_held)).unwrap();
+        assert!(plain.get("burn").is_none());
+        assert!(plain["pick"].get("burn").is_none());
+        let burning_json = |v: &serde_json::Value| {
+            v["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["provider"] == "zai-coding-plan")
+                .unwrap()["burn"]
+                .clone()
+        };
+        assert!(burning_json(&plain).is_null());
+
+        let d = evaluate_with(
+            &full(BURN_ZAI),
+            &at("10:00"),
+            &snaps,
+            &no_held,
+            &no_down,
+            &burning("zai-coding-plan", "5h", 0.5),
+        );
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["pick"]["burn"], "5h");
+        assert_eq!(json["burn"]["zai-coding-plan"]["window"], "5h");
+        assert_eq!(burning_json(&json), "5h");
+    }
+
     #[test]
     fn a_marked_down_provider_is_skipped_and_says_why() {
         let cfg = full("");
@@ -945,7 +1489,14 @@ order = ["openkodo", "routerplus"]
                 reason: "upstream limit".into(),
             },
         );
-        let d = evaluate_with(&cfg, &at("10:00"), &snaps, &BTreeMap::new(), &down);
+        let d = evaluate_with(
+            &cfg,
+            &at("10:00"),
+            &snaps,
+            &BTreeMap::new(),
+            &down,
+            &BTreeMap::new(),
+        );
         let zaleris = d.candidate("zaleris").unwrap();
         assert_eq!(zaleris.health, Health::Spent);
         assert!(!zaleris.eligible);
@@ -969,7 +1520,14 @@ order = ["openkodo", "routerplus"]
                 reason: "upstream limit".into(),
             },
         );
-        let d = evaluate_with(&cfg, &at("10:00"), &snaps, &BTreeMap::new(), &expired);
+        let d = evaluate_with(
+            &cfg,
+            &at("10:00"),
+            &snaps,
+            &BTreeMap::new(),
+            &expired,
+            &BTreeMap::new(),
+        );
         assert_eq!(d.candidate("zaleris").unwrap().health, Health::Ok);
     }
 
@@ -986,7 +1544,14 @@ order = ["openkodo", "routerplus"]
                 reason: "api down".into(),
             },
         );
-        let d = evaluate_with(&cfg, &at("10:00"), &[], &BTreeMap::new(), &down);
+        let d = evaluate_with(
+            &cfg,
+            &at("10:00"),
+            &[],
+            &BTreeMap::new(),
+            &down,
+            &BTreeMap::new(),
+        );
         assert_eq!(d.candidate("openkodo").unwrap().health, Health::Spent);
     }
 

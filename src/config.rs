@@ -435,6 +435,29 @@ pub struct ArbiterProvider {
     /// Usage window limits, keyed by window name (`5h`, `7d`, `daily`, …).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub windows: BTreeMap<String, WindowLimit>,
+    /// Burn priority: while the named window is still mostly unspent and
+    /// its reset is close, the arbiter picks this provider to use the
+    /// quota up before it resets. Absent = never.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn: Option<BurnRule>,
+}
+
+/// `[arbiter.providers.<id>.burn]` — burn priority (use-it-or-lose-it).
+/// Not the snapshot's burn-rate stat — that one measures how fast a window
+/// fills; this rule spends a window down when its quota would otherwise
+/// expire unused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BurnRule {
+    /// The window to burn, by name (`5h`, `daily`, `7d`, `pass`, …) — one
+    /// the source reports with a reset time.
+    pub window: String,
+    /// Prioritize while the window resets within this many hours.
+    pub hours: f64,
+    /// …and while the window is still under this much used, in percent.
+    /// Strict: once the entry is made the rule holds until the window
+    /// refreshes or the provider is spent hard.
+    pub used_max_pct: f64,
 }
 
 /// One entry of a provider's model allowlist.
@@ -819,6 +842,34 @@ impl Config {
                     ));
                 }
                 check_window_limit(path, &format!("{section}.windows.{window}"), limit)?;
+            }
+            if let Some(burn) = &p.burn {
+                let b = format!("{section}.burn");
+                if burn.window.trim().is_empty() {
+                    return Err(config_error(
+                        path,
+                        &format!("{b}: window must not be empty"),
+                    ));
+                }
+                // `" 5h "` would never match a reading's window name.
+                if burn.window.trim() != burn.window {
+                    return Err(config_error(
+                        path,
+                        &format!("{b}: window must not have surrounding whitespace"),
+                    ));
+                }
+                if !burn.hours.is_finite() || burn.hours <= 0.0 {
+                    return Err(config_error(
+                        path,
+                        &format!("{b}: hours must be a positive number"),
+                    ));
+                }
+                if !(burn.used_max_pct > 0.0 && burn.used_max_pct <= 100.0) {
+                    return Err(config_error(
+                        path,
+                        &format!("{b}: used_max_pct must be above 0 and at most 100"),
+                    ));
+                }
             }
         }
         for (i, entry) in a.schedule.iter().enumerate() {
@@ -1583,6 +1634,39 @@ max_pct = 80
     }
 
     #[test]
+    fn a_burn_rule_is_read_as_written_and_is_absent_by_default() {
+        let path = Path::new("config.toml");
+        let cfg = Config::parse(
+            "[arbiter.providers.zaleris]\nmodels = [{ id = \"m\" }]\n\n[arbiter.providers.zaleris.burn]\nwindow = \"daily\"\nhours = 12\nused_max_pct = 80\n",
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.arbiter.providers["zaleris"].burn,
+            Some(BurnRule {
+                window: "daily".into(),
+                hours: 12.0,
+                used_max_pct: 80.0,
+            })
+        );
+        // The whole window may be burned down; none of it is not a rule.
+        let all = Config::parse(
+            "[arbiter.providers.zaleris.burn]\nwindow = \"daily\"\nhours = 12\nused_max_pct = 100\n",
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            all.arbiter.providers["zaleris"]
+                .burn
+                .as_ref()
+                .map(|b| b.used_max_pct),
+            Some(100.0)
+        );
+        let plain = Config::parse("[arbiter]\n", path).unwrap();
+        assert!(plain.arbiter.providers.is_empty());
+    }
+
+    #[test]
     fn arbiter_values_are_checked_even_when_disabled() {
         let path = Path::new("config.toml");
         let err = Config::parse("[arbiter]\ntimezone = \"Not/AZone\"\n", path).unwrap_err();
@@ -1622,6 +1706,30 @@ max_pct = 80
             (
                 "[[arbiter.schedule]]\nname = \"n\"\nfrom = \"17:00\"\nto = \"07:00\"\norder = [\"\"]\n",
                 "order entries must not be empty",
+            ),
+            (
+                "[arbiter.providers.p.burn]\nwindow = \"5h\"\nhours = 0\nused_max_pct = 90\n",
+                "arbiter.providers.p.burn: hours must be a positive number",
+            ),
+            (
+                "[arbiter.providers.p.burn]\nwindow = \"5h\"\nhours = -1\nused_max_pct = 90\n",
+                "burn: hours must be a positive number",
+            ),
+            (
+                "[arbiter.providers.p.burn]\nwindow = \" \"\nhours = 1\nused_max_pct = 90\n",
+                "burn: window must not be empty",
+            ),
+            (
+                "[arbiter.providers.p.burn]\nwindow = \" 5h \"\nhours = 1\nused_max_pct = 90\n",
+                "burn: window must not have surrounding whitespace",
+            ),
+            (
+                "[arbiter.providers.p.burn]\nwindow = \"5h\"\nhours = 1\nused_max_pct = 0\n",
+                "burn: used_max_pct must be above 0 and at most 100",
+            ),
+            (
+                "[arbiter.providers.p.burn]\nwindow = \"5h\"\nhours = 1\nused_max_pct = 101\n",
+                "used_max_pct must be above 0 and at most 100",
             ),
         ] {
             let err = Config::parse(text, path).unwrap_err();

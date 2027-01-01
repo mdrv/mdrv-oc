@@ -32,14 +32,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    Clock, Decision, Down, Health, Held, HeldWindow, Pick, evaluate_with, held_out, provider_for,
+    BurnMark, Clock, Decision, Down, Health, Held, HeldWindow, Pick, burn_condition, evaluate_with,
+    held_out, provider_for,
 };
 use crate::config::{Config, ModelTier};
 use crate::error::{Error, Result};
 #[cfg(not(test))]
 use crate::quota::credential::load_opencode_config;
 use crate::quota::format::{self, DEFAULT_SWITCH};
-use crate::quota::snapshot::{QuotaSnapshot, state_dir};
+use crate::quota::snapshot::{Level, QuotaSnapshot, state_dir};
 use crate::quota::source;
 use crate::schedule::now_ms;
 use crate::server::{self, Endpoint, ServerSession};
@@ -75,6 +76,11 @@ pub struct State {
     /// that the OpenCode plugin writes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub down: BTreeMap<String, Down>,
+    /// Providers under a burn rule — their window resets soon and its
+    /// quota is being used down first — by quota id, until the window
+    /// refreshes or the provider is spent hard.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub burn: BTreeMap<String, BurnMark>,
     /// The last agent-default patch that went through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patched: Option<Patched>,
@@ -260,7 +266,15 @@ pub fn apply(
     let clock = Clock::at(arbiter, now)?;
     // Marks that have run their course are forgotten.
     state.down.retain(|_, d| d.until_ms > now);
-    let decision = evaluate_with(arbiter, &clock, snapshots, &state.held, &state.down);
+    update_burn(state, arbiter, snapshots, &clock);
+    let decision = evaluate_with(
+        arbiter,
+        &clock,
+        snapshots,
+        &state.held,
+        &state.down,
+        &state.burn,
+    );
     let mut report = TickReport::default();
 
     update_held(state, arbiter, &decision, snapshots, &clock);
@@ -282,6 +296,62 @@ pub fn apply(
         pick: decision.pick.as_ref().map(Pick::model_ref),
     });
     Ok(report)
+}
+
+/// Enter and leave burn marks. A rule enters while its window resets
+/// within its hours and is still under its used percent; the mark then
+/// holds until the window refreshes — its reset moved — or the provider
+/// is spent hard or marked down. The used percent is not looked at again
+/// on the way out: a window the burning itself pushes past the threshold
+/// keeps burning instead of flapping at the line.
+fn update_burn(
+    state: &mut State,
+    arbiter: &crate::config::ArbiterConfig,
+    snapshots: &[QuotaSnapshot],
+    clock: &Clock,
+) {
+    let now = clock.at_ms;
+    // A mark outlives neither its provider nor its rule.
+    state
+        .burn
+        .retain(|id, _| arbiter.providers.get(id).is_some_and(|p| p.burn.is_some()));
+    for (id, prov) in &arbiter.providers {
+        let Some(rule) = &prov.burn else {
+            continue;
+        };
+        let snap = snapshots.iter().find(|s| &s.provider == id);
+        let fresh =
+            snap.is_some_and(|s| !s.stale && s.error.is_none() && s.fetched_at_ms.is_some());
+        if let Some(mark) = state.burn.get(id) {
+            let reset = snap
+                .and_then(|s| s.windows.iter().find(|w| w.name == mark.window))
+                .and_then(|w| w.resets_at_ms);
+            // Refreshed once the reset it was entered against has passed,
+            // or a fresh reading shows the window on a different reset —
+            // or gone.
+            let refreshed = now >= mark.reset_at_ms || (fresh && reset != Some(mark.reset_at_ms));
+            let spent_hard = snap.is_some_and(|s| s.exhausted || s.level == Level::Stop)
+                || breaker_down(state, id, now);
+            if refreshed || spent_hard {
+                state.burn.remove(id);
+            }
+        }
+        // A provider the breaker has down, or that is switched off, does
+        // not start a burn; it can once the mark has expired.
+        if !state.burn.contains_key(id)
+            && !breaker_down(state, id, now)
+            && prov.enabled != Some(false)
+            && let Some(mark) = snap.and_then(|s| burn_condition(rule, s, now))
+        {
+            state.burn.insert(id.clone(), mark);
+        }
+    }
+}
+
+/// Whether the breaker has `provider` down at `now` — an expired mark
+/// does not count, whether or not the sweep has dropped it yet.
+fn breaker_down(state: &State, provider: &str, now: i64) -> bool {
+    state.down.get(provider).is_some_and(|d| d.until_ms > now)
 }
 
 /// Forget what the arbiter remembers — one session's history when
@@ -429,7 +499,15 @@ fn switch_to_ep(
         None => {
             let inbox = path.with_file_name("arbiter-failures.jsonl");
             drain_failures_from(&inbox, &mut state, cfg, &clock, now)?;
-            let decision = evaluate_with(&cfg.arbiter, &clock, snapshots, &state.held, &state.down);
+            update_burn(&mut state, &cfg.arbiter, snapshots, &clock);
+            let decision = evaluate_with(
+                &cfg.arbiter,
+                &clock,
+                snapshots,
+                &state.held,
+                &state.down,
+                &state.burn,
+            );
             let Some(pick) = &decision.pick else {
                 return Err(Error::InvalidInput {
                     msg: "no provider qualifies right now — see `arbiter explain`".into(),
@@ -909,11 +987,16 @@ fn patch_defaults(
     match server::set_agent_models(ep, &targets) {
         Ok(()) => {
             let agents: Vec<&str> = targets.keys().map(String::as_str).collect();
+            let burning = pick
+                .burn
+                .as_deref()
+                .map(|w| format!(" (burn: {w} window)"))
+                .unwrap_or_default();
             log(
                 clock,
                 "patch",
                 "",
-                &format!("agents {} → {model}", agents.join(", ")),
+                &format!("agents {} → {model}{burning}", agents.join(", ")),
             );
             state.restore.extend(replaced);
             state.patched = Some(Patched {
@@ -1655,6 +1738,244 @@ order = ["zaleris", "zai-coding-plan", "openkodo", "routerplus"]
         assert!(state.held.is_empty());
     }
 
+    // Burn priority --------------------------------------------------------
+
+    const ZAI_BURN: &str = r#"
+[arbiter.providers.zai-coding-plan.burn]
+window = "daily"
+hours = 1
+used_max_pct = 90
+"#;
+
+    fn with_used(mut snaps: Vec<QuotaSnapshot>, provider: &str, pct: f64) -> Vec<QuotaSnapshot> {
+        snaps
+            .iter_mut()
+            .find(|s| s.provider == provider)
+            .unwrap()
+            .windows[0]
+            .used_pct = pct;
+        snaps
+    }
+
+    #[test]
+    fn burn_priority_takes_the_pick_and_the_defaults_with_it() {
+        let cfg = config(ZAI_BURN);
+        let mock = mock_with(
+            &listing(&[]),
+            ACTIVE,
+            &[("PATCH /api/experimental/config", "204 No Content", "")],
+        );
+        let mut state = State::default();
+        // zaleris is first in the order; zai's window resets within the
+        // hour with most of it left, so zai burns.
+        let report = apply_at(&mut state, &mock, &cfg, &healthy(), &[], NOW);
+        assert_eq!(
+            state.burn.get("zai-coding-plan"),
+            Some(&BurnMark {
+                window: "daily".into(),
+                reset_at_ms: RESET,
+                entered_at_ms: NOW,
+            })
+        );
+        assert_eq!(
+            state.last.as_ref().and_then(|l| l.pick.as_deref()),
+            Some(ZAI_FLASH)
+        );
+        assert_eq!(report.patched.as_deref(), Some(ZAI_FLASH));
+        assert_eq!(hits(&mock, "patch /api/experimental/config"), 1);
+        let patch = body_of(&mock, "patch /api/experimental/config");
+        assert!(patch.contains(r#""model":"zai-coding-sleev/glm-5.3-flash""#));
+
+        // Past the threshold — over max_pct, even — the burn holds: still
+        // zai, and no second patch.
+        apply_at(
+            &mut state,
+            &mock,
+            &cfg,
+            &with_used(healthy(), "zai-coding-plan", 96.0),
+            &[],
+            NOW + MIN,
+        );
+        assert_eq!(hits(&mock, "patch /api/experimental/config"), 1);
+        assert!(state.burn.contains_key("zai-coding-plan"));
+        assert!(state.held.is_empty());
+    }
+
+    #[test]
+    fn a_burn_mark_ends_with_its_window_and_a_new_cycle_can_burn_again() {
+        let cfg = config(ZAI_BURN);
+        let mock = mock_with(
+            &listing(&[]),
+            ACTIVE,
+            &[("PATCH /api/experimental/config", "204 No Content", "")],
+        );
+        let mut state = State::default();
+        apply_at(&mut state, &mock, &cfg, &healthy(), &[], NOW);
+        assert!(state.burn.contains_key("zai-coding-plan"));
+
+        // A new cycle, a day off: nothing to burn any more.
+        let next_reset = RESET + 24 * 3_600_000;
+        let mut next = with_used(healthy(), "zai-coding-plan", 10.0);
+        next[0].windows[0].resets_at_ms = Some(next_reset);
+        apply_at(&mut state, &mock, &cfg, &next, &[], NOW + MIN);
+        assert!(state.burn.is_empty());
+        assert_eq!(
+            state.last.as_ref().and_then(|l| l.pick.as_deref()),
+            Some(ZALERIS)
+        );
+
+        // Half an hour before that reset: it burns again, against it.
+        let later = next_reset - 30 * MIN;
+        apply_at(&mut state, &mock, &cfg, &next, &[], later);
+        assert_eq!(
+            state.burn.get("zai-coding-plan").map(|m| m.reset_at_ms),
+            Some(next_reset)
+        );
+        assert_eq!(
+            state.last.as_ref().and_then(|l| l.pick.as_deref()),
+            Some(ZAI_FLASH)
+        );
+    }
+
+    #[test]
+    fn a_burn_mark_ends_when_the_provider_is_marked_down_or_spent_hard() {
+        let cfg = config(ZAI_BURN);
+        let mock = mock_with(&listing(&[]), ACTIVE, &[]);
+        let mut state = State::default();
+        apply_at(&mut state, &mock, &cfg, &healthy(), &[], NOW);
+        assert!(state.burn.contains_key("zai-coding-plan"));
+
+        // The breaker trips: out, burn or not.
+        state.down.insert(
+            "zai-coding-plan".into(),
+            Down {
+                at_ms: NOW,
+                until_ms: NOW + 10 * MIN,
+                reason: "429s".into(),
+            },
+        );
+        apply_at(&mut state, &mock, &cfg, &healthy(), &[], NOW + MIN);
+        assert!(state.burn.is_empty());
+        assert_eq!(
+            state.last.as_ref().and_then(|l| l.pick.as_deref()),
+            Some(ZALERIS)
+        );
+
+        // The mark expires while the window is still close: it burns again.
+        apply_at(&mut state, &mock, &cfg, &healthy(), &[], NOW + 11 * MIN);
+        assert!(state.burn.contains_key("zai-coding-plan"));
+
+        // Spent hard: done for this cycle.
+        let mut gone = healthy();
+        gone[0].exhausted = true;
+        apply_at(&mut state, &mock, &cfg, &gone, &[], NOW + 12 * MIN);
+        assert!(state.burn.is_empty());
+    }
+
+    #[test]
+    fn a_stale_reading_neither_starts_nor_ends_a_burn() {
+        let cfg = config(ZAI_BURN);
+        let mock = mock_with(&listing(&[]), ACTIVE, &[]);
+        let mut state = State::default();
+        let mut stale = healthy();
+        stale[0].stale = true;
+        apply_at(&mut state, &mock, &cfg, &stale, &[], NOW);
+        assert!(state.burn.is_empty());
+
+        apply_at(&mut state, &mock, &cfg, &healthy(), &[], NOW);
+        assert!(state.burn.contains_key("zai-coding-plan"));
+        // Stale readings in between do not end it…
+        apply_at(&mut state, &mock, &cfg, &stale, &[], NOW + MIN);
+        assert!(state.burn.contains_key("zai-coding-plan"));
+        // …but the reset passing does, reading or no reading.
+        apply_at(&mut state, &mock, &cfg, &stale, &[], RESET + MIN);
+        assert!(state.burn.is_empty());
+    }
+
+    #[test]
+    fn removing_the_burn_rule_drops_its_mark() {
+        let mock = mock_with(&listing(&[]), ACTIVE, &[]);
+        let mut state = State::default();
+        apply_at(&mut state, &mock, &config(ZAI_BURN), &healthy(), &[], NOW);
+        assert!(state.burn.contains_key("zai-coding-plan"));
+        apply_at(&mut state, &mock, &config(""), &healthy(), &[], NOW + MIN);
+        assert!(state.burn.is_empty());
+    }
+
+    #[test]
+    fn an_expired_down_mark_neither_ends_nor_blocks_a_burn() {
+        // `arbiter switch` evaluates without sweeping expired marks first.
+        let cfg = config(ZAI_BURN);
+        let at = |now| Clock::at(&cfg.arbiter, now).unwrap();
+        let mut state = State::default();
+        state.down.insert(
+            "zai-coding-plan".into(),
+            Down {
+                at_ms: NOW - 11 * MIN,
+                until_ms: NOW - MIN,
+                reason: "429s".into(),
+            },
+        );
+        update_burn(&mut state, &cfg.arbiter, &healthy(), &at(NOW));
+        assert!(state.burn.contains_key("zai-coding-plan"));
+        update_burn(&mut state, &cfg.arbiter, &healthy(), &at(NOW + MIN));
+        assert!(state.burn.contains_key("zai-coding-plan"));
+    }
+
+    #[test]
+    fn a_failed_reading_does_not_start_a_burn() {
+        let cfg = config(ZAI_BURN);
+        let mut failed = healthy();
+        failed[0].error = Some("502 Bad Gateway".into());
+        let mut state = State::default();
+        update_burn(
+            &mut state,
+            &cfg.arbiter,
+            &failed,
+            &Clock::at(&cfg.arbiter, NOW).unwrap(),
+        );
+        assert!(state.burn.is_empty());
+    }
+
+    #[test]
+    fn a_switched_off_provider_does_not_burn() {
+        let mut cfg = config(ZAI_BURN);
+        cfg.arbiter
+            .providers
+            .get_mut("zai-coding-plan")
+            .unwrap()
+            .enabled = Some(false);
+        let mut state = State::default();
+        update_burn(
+            &mut state,
+            &cfg.arbiter,
+            &healthy(),
+            &Clock::at(&cfg.arbiter, NOW).unwrap(),
+        );
+        assert!(state.burn.is_empty());
+    }
+
+    #[test]
+    fn a_mark_for_a_provider_that_left_the_config_is_dropped() {
+        let cfg = config(ZAI_BURN);
+        let mut state = State::default();
+        state.burn.insert(
+            "gone".into(),
+            BurnMark {
+                window: "daily".into(),
+                reset_at_ms: RESET,
+                entered_at_ms: NOW,
+            },
+        );
+        update_burn(
+            &mut state,
+            &cfg.arbiter,
+            &healthy(),
+            &Clock::at(&cfg.arbiter, NOW).unwrap(),
+        );
+        assert!(!state.burn.contains_key("gone"));
+    }
+
     #[test]
     fn a_manual_change_is_respected_for_the_cooldown() {
         let cfg = config("");
@@ -2072,6 +2393,14 @@ order = ["zai-coding-plan", "zaleris"]
             schedule: Some("all".into()),
             pick: Some(ZALERIS.into()),
         });
+        state.burn.insert(
+            "zai-coding-plan".into(),
+            BurnMark {
+                window: "daily".into(),
+                reset_at_ms: RESET,
+                entered_at_ms: NOW,
+            },
+        );
         state.save_to(&path).unwrap();
 
         let mut back = State::load_from(&path).unwrap();
