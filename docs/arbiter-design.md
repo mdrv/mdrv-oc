@@ -387,8 +387,8 @@ It is inert unless `[arbiter] enabled = true`.
    patch client, arbiter core, daemon enforcement, CLI, docs.
 2. ✅ OpenCode plugin (retry-driven breaker sensor + `--auto` failover) and the
    agent-facing `arbiter switch` command.
-3. Pi virtual-model extension (`arbiter/auto`) using the same `pick --json` —
-   not scheduled for v0.6.0; deferred until Pi is actually in use.
+3. ✅ Pi virtual-model extension (`arbiter/auto`) using the same `pick --json` —
+   shipped in npi's daemon (`NPI_PROVIDER=arbiter`), the first real Pi consumer.
 4. Deferred past v0.6.0: Chinese public-holiday table for OpenKodo off-peak,
    RouterPlus balance command plugin, history/audit views.
 
