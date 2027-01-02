@@ -1265,16 +1265,26 @@ fn write_document(path: &Path, doc: &DocumentMut) -> Result<()> {
 /// Write `text` to `path` through a temporary file and a rename, so a
 /// crash mid-write cannot leave half a document. A file that already exists
 /// keeps its permissions.
+/// The mode a config file gets when it is created — private either way.
+#[cfg(unix)]
+fn private_mode() -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::Permissions::from_mode(0o600)
+}
+
+#[cfg(not(unix))]
+fn private_mode() -> std::fs::Permissions {
+    std::fs::Permissions::default()
+}
+
 fn write_text(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let previous = std::fs::metadata(path).ok().map(|m| m.permissions());
-    let tmp = path.with_extension("toml.tmp");
+    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
     std::fs::write(&tmp, text)?;
-    if let Some(mode) = previous {
-        std::fs::set_permissions(&tmp, mode)?;
-    }
+    std::fs::set_permissions(&tmp, previous.unwrap_or_else(private_mode))?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -1302,16 +1312,24 @@ pub fn apply_document(
         Err(e) => return Err(Error::Io(e)),
     };
     Config::parse(&text, draft)?;
-    if let Some(base) = base
-        && read_or_empty(path)? != read_or_empty(base)?
-    {
-        return Err(Error::InvalidInput {
-            msg: format!(
-                "{} changed since the draft was taken from {} — take a fresh draft and make the change again",
-                path.display(),
-                base.display()
-            ),
-        });
+    if let Some(base) = base {
+        if base == path {
+            return Err(Error::InvalidInput {
+                msg: format!(
+                    "{} must not be given as its own base — the origin check would compare the file with itself",
+                    base.display()
+                ),
+            });
+        }
+        if read_or_empty(path)? != read_or_empty(base)? {
+            return Err(Error::InvalidInput {
+                msg: format!(
+                    "{} changed since the draft was taken from {} — take a fresh draft and make the change again",
+                    path.display(),
+                    base.display()
+                ),
+            });
+        }
     }
     if dry_run {
         return Ok(None);
@@ -1604,11 +1622,13 @@ interval_secs = 300
         let dir = tmp("apply-new");
         let (live, draft) = (dir.join("config.toml"), dir.join("draft.toml"));
         write(&draft, "[quota]\nwarn_pct = 90\n");
-        // Nothing to back up yet.
+        // Nothing to back up yet, and a new file is private right away — it
+        // does not inherit the umask.
         assert_eq!(apply_document(&live, &draft, None, false).unwrap(), None);
         assert_eq!(read(&live), "[quota]\nwarn_pct = 90\n");
         assert!(!dir.join("config.toml.bak").exists());
-        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mode = std::fs::metadata(&live).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         write(&draft, "[quota]\nwarn_pct = 91\n");
         assert!(
             apply_document(&live, &draft, None, false)
@@ -1617,6 +1637,20 @@ interval_secs = 300
         );
         let mode = std::fs::metadata(&live).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn apply_rejects_a_base_that_is_the_file_itself() {
+        let dir = tmp("apply-self-base");
+        let (live, draft) = (dir.join("config.toml"), dir.join("draft.toml"));
+        write(&live, "[quota]\nwarn_pct = 90\n");
+        write(&draft, "[quota]\nwarn_pct = 91\n");
+        let err = apply_document(&live, &draft, Some(&live), false).unwrap_err();
+        assert!(
+            err.to_string().contains("must not be given as its own base"),
+            "unexpected: {err}"
+        );
+        assert_eq!(read(&live), "[quota]\nwarn_pct = 90\n");
     }
 
     #[test]

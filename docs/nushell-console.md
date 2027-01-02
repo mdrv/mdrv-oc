@@ -46,7 +46,7 @@ o                  probe now (Arbiter)
 s                  switch a tracked session (Arbiter)
 a                  the arbiter settings editor (Arbiter)
 /                  filter (search box, Esc leaves)
-r                  refresh now     Enter      return the selected row
+r                  refresh now     Enter      submit a dialog (a page table ignores it)
 q / ctrl+c         quit
 ```
 
@@ -127,6 +127,9 @@ level). Changes are held in a draft copy of the config; `apply` first runs
 lands the file — a bad draft is refused and the live config is never half
 written, and the previous file is kept as `config.toml.bak`. `edit the whole
 file in $EDITOR` is the escape hatch for anything the dialogs do not cover.
+Applying the draft loses comments (structure and values are kept; the
+previous file, comments and all, stays in `config.toml.bak`) — a
+hand-commented file is best edited with `config edit`.
 
 ## The Schedule page
 
@@ -186,7 +189,7 @@ without a pty.
 
 The gate's own check is `scripts/console-check.nu`. It is pure nu: it builds
 the tree and pins every widget id and each page's rendered headers, then
-answers the three reads through `scripts/fake-mdrv-oc.nu` — a fake `mdrv-oc`
+answers the four reads through `scripts/fake-mdrv-oc.nu` — a fake `mdrv-oc`
 behind a generated sh shim (`nu script.nu` needs `--` before script args,
 because nu eats trailing flags like `--json` itself) — asserting the
 placeholder rows and the `(arbiter status failed)` degradation. The dialogs

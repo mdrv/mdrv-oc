@@ -6,8 +6,9 @@
 #   mdrv-oc tui extract        # write the script out to customize it
 #   nu console.nu | get selected?.id   # run a copy directly, take the picked id
 #
-# Pages 1/2/3 or [ ]: arrows/hjkl move · tab aims the visible page's table ·
-# / filter · r refresh · Enter return the highlighted row · q quit.
+# Pages 1/2/3/4 or [ ]: arrows/hjkl move · tab aims the visible page's table ·
+# / filter · r refresh · q quit. Enter only submits dialogs — on a page's
+# table it does nothing.
 #   Queue    d cancel · f fire now · e edit text · +/- nudge 15m
 #   Quota    the stored readings; the highlighted provider in detail
 #   Arbiter  f down for N minutes · p down until a probe passes · c clear ·
@@ -129,20 +130,51 @@ def cfg-get [doc: any, path: string, default: any] {
 # Set one dotted path. A key that is present but empty is not the same as one
 # that is absent — `timezone = ""` does not mean "the system's zone" — so
 # clearing a leaf is its own verb below.
-def cfg-set [doc: any, path: string, val: any] {
+export def cfg-set [doc: any, path: string, val: any] {
+    # Numeric segments address list positions ("arbiter.schedule.0.from");
+    # everything else is a record key. A missing middle segment becomes a
+    # placeholder shaped for the next one.
     let parts = ($path | split row ".")
     let head = ($parts | first)
-    if ($parts | length) == 1 { return ($doc | upsert $head $val) }
-    let sub = (try { $doc | get $head } catch { {} } | default {})
-    $doc | upsert $head (cfg-set $sub ($parts | skip 1 | str join ".") $val)
+    let num = ($head =~ '^[0-9]+$')
+    if ($parts | length) == 1 {
+        if $num {
+            return ($doc | upsert ($head | into int) $val)
+        }
+        return ($doc | upsert $head $val)
+    }
+    let rest = ($parts | skip 1 | str join ".")
+    let next = ($parts | get 1)
+    let empty = (if ($next =~ '^[0-9]+$') { [] } else { {} })
+    let sub = (try {
+        if $num { $doc | get ($head | into int) } else { $doc | get $head }
+    } catch { $empty } | default $empty)
+    if $num {
+        $doc | upsert ($head | into int) (cfg-set $sub $rest $val)
+    } else {
+        $doc | upsert $head (cfg-set $sub $rest $val)
+    }
 }
 
-def cfg-del [doc: any, path: string] {
+export def cfg-del [doc: any, path: string] {
     let parts = ($path | split row ".")
     let head = ($parts | first)
-    if ($parts | length) == 1 { return (try { $doc | reject $head } catch { $doc }) }
-    let sub = (try { $doc | get $head } catch { {} } | default {})
-    $doc | upsert $head (cfg-del $sub ($parts | skip 1 | str join "."))
+    let num = ($head =~ '^[0-9]+$')
+    if ($parts | length) == 1 {
+        if $num {
+            return (try { $doc | reject ($head | into int) } catch { $doc })
+        }
+        return (try { $doc | reject $head } catch { $doc })
+    }
+    let sub = (try {
+        if $num { $doc | get ($head | into int) } else { $doc | get $head }
+    } catch { return $doc })
+    let new_sub = (cfg-del $sub ($parts | skip 1 | str join "."))
+    if $num {
+        $doc | upsert ($head | into int) $new_sub
+    } else {
+        $doc | upsert $head $new_sub
+    }
 }
 
 # Lists of tables (models, schedule entries, thresholds) are addressed by one
@@ -209,12 +241,27 @@ def settings-num [doc, path: string, title: string, help: string] {
 # One Yes/No leaf: Yes sets `true` (or removes the key when that means on),
 # No clears it. `absent means on` stays invisible to the user — the question
 # carries the current value instead.
-def settings-bool [doc, path: string, title: string, current: bool] {
-    if (confirm $"($title) — currently ($current)") {
-        if $current { return {doc: $doc, changed: false} }
+# A boolean key. `raw` is the stored value (null when the key is absent) and
+# `on_absent` says absence means on — provider and probe switches work that
+# way, so "no" there must write `false`, not delete the key (deleting keeps
+# the default on).
+def settings-bool [doc, path: string, title: string, raw: any, on_absent: bool] {
+    let on = (if $raw == null { $on_absent } else { $raw })
+    let present = ($raw != null)
+    let shown = (if $present { $"($raw)" } else { $"($on) — the default" })
+    if (confirm $"($title) — currently ($shown)") {
+        let noop = (if $on_absent { not $present } else { $present and $raw })
+        if $noop { return {doc: $doc, changed: false} }
+        if $on_absent {
+            return {doc: (cfg-del $doc $path), changed: true}
+        }
         return {doc: (cfg-set $doc $path true), changed: true}
     }
-    if not $current { return {doc: $doc, changed: false} }
+    let noop = (if $on_absent { $present and (not $raw) } else { not $present })
+    if $noop { return {doc: $doc, changed: false} }
+    if $on_absent {
+        return {doc: (cfg-set $doc $path false), changed: true}
+    }
     {doc: (cfg-del $doc $path), changed: true}
 }
 
@@ -231,18 +278,37 @@ def settings-choice [doc, path: string, title: string, choices: list, current: s
 }
 
 # The `[arbiter]` table's own knobs.
-def settings-general [doc] {
+def settings-defaults [] {
+    # The binary's own defaults (`config defaults -j`), so the editor's shown
+    # values cannot drift from what the daemon does when a key is absent. An
+    # empty record on failure falls back to the literals below.
+    let out = (cli-capture "--json" "config" "defaults")
+    if $out.exit_code == 0 {
+        try { $out.stdout | from json } catch { {} }
+    } else {
+        {}
+    }
+}
+
+def settings-view [doc: any, defaults: any] {
+    # For display only: the doc wins, the defaults fill the gaps.
+    let arb = (($defaults.arbiter? | default {}) | merge ($doc.arbiter? | default {}))
+    $doc | upsert arbiter $arb
+}
+
+def settings-general [doc, defaults] {
     mut d = $doc
     loop {
-        let on = (cfg-get $d "arbiter.enabled" false)
-        let zone = (cfg-get $d "arbiter.timezone" "unset")
-        let agents = (cfg-get $d "arbiter.agents" [] | str join ", ")
-        let cooldown = (cfg-get $d "arbiter.manual_cooldown_secs" 1800)
-        let stay = (cfg-get $d "arbiter.min_stay_secs" 600)
-        let resume = (cfg-get $d "arbiter.resume_pct" 80.0)
-        let maxpct = (cfg-get $d "arbiter.default_max_pct" 95.0)
-        let eta = (cfg-get $d "arbiter.min_eta_minutes" 10.0)
-        let probe = (cfg-get $d "arbiter.probe_interval_secs" 0)
+        let view = (settings-view $d $defaults)
+        let on = (cfg-get $view "arbiter.enabled" false)
+        let zone = (cfg-get $view "arbiter.timezone" "unset")
+        let agents = (cfg-get $view "arbiter.agents" [] | str join ", ")
+        let cooldown = (cfg-get $view "arbiter.manual_cooldown_secs" 1800)
+        let stay = (cfg-get $view "arbiter.min_stay_secs" 600)
+        let resume = (cfg-get $view "arbiter.resume_pct" 80.0)
+        let maxpct = (cfg-get $view "arbiter.default_max_pct" 95.0)
+        let eta = (cfg-get $view "arbiter.min_eta_minutes" 10.0)
+        let probe = (cfg-get $view "arbiter.probe_interval_secs" 0)
         let items = [
             {label: $"enabled — the arbiter steers at all  [currently ($on)]", action: "enabled"}
             {label: $"timezone — IANA name; unset means the system's zone  [currently ($zone)]", action: "timezone"}
@@ -260,9 +326,9 @@ def settings-general [doc] {
         let act = ($choice.action? | default "back")
         if $act == "back" { return $d }
         let r = (match $act {
-            "enabled" => { settings-bool $d "arbiter.enabled" "The arbiter steers at all" $on }
+            "enabled" => { settings-bool $d "arbiter.enabled" "The arbiter steers at all" (cfg-get $d "arbiter.enabled" null) false }
             "timezone" => { settings-text $d "arbiter.timezone" "Timezone" "an IANA name such as Asia/Jakarta; empty clears it" (cfg-get $d "arbiter.timezone" "") {|x| $x } true }
-            "agents" => { settings-agents $d }
+            "agents" => { settings-agents $d $view }
             "cooldown" => { settings-int $d "arbiter.manual_cooldown_secs" "Respect hand-picked sessions for" "seconds, at least 1" }
             "stay" => { settings-int $d "arbiter.min_stay_secs" "Shortest stay after a steer" "seconds, at least 1" }
             "resume" => { settings-num $d "arbiter.resume_pct" "A held-out provider returns under" "percent used, 0–100" }
@@ -275,8 +341,8 @@ def settings-general [doc] {
     }
 }
 
-def settings-agents [doc] {
-    let current = (cfg-get $doc "arbiter.agents" [] | str join ", ")
+def settings-agents [doc, view] {
+    let current = (cfg-get $view "arbiter.agents" [] | str join ", ")
     let answer = (ask-text $"Agents the defaults are patched for — comma-separated  [current: ($current)]" $current)
     if $answer == null { return {doc: $doc, changed: false} }
     let vals = ($answer | str trim | split row "," | each {|x| $x | str trim } | where {|x| $x != "" })
@@ -333,7 +399,7 @@ def settings-provider-menu [doc, id: string] {
             }
         } else {
             let r = (match $action {
-                "enabled" => { settings-bool $d $"($base).enabled" "This provider participates" (cfg-get $d $"($base).enabled" true) }
+                "enabled" => { settings-bool $d $"($base).enabled" "This provider participates" (cfg-get $d $"($base).enabled" null) true }
                 "switch" => { settings-text $d $"($base).switch_provider" "Switch provider" "an OpenCode provider id; empty clears it" (cfg-get $d $"($base).switch_provider" "") {|x| $x } true }
                 "models" => { {doc: (settings-models $d $id), changed: false} }
                 "windows" => { {doc: (settings-windows $d $id), changed: false} }
@@ -496,7 +562,7 @@ def settings-probe [doc, id: string] {
     } else if $what =~ '^url' {
         (settings-text $d $"($base).url" "Probe endpoint" "a base url; empty clears it" (cfg-get $d $"($base).url" "") {|x| $x } true).doc
     } else if $what =~ '^enabled' {
-        (settings-bool $d $"($base).enabled" "Probe this provider" (cfg-get $d $"($base).enabled" true)).doc
+        (settings-bool $d $"($base).enabled" "Probe this provider" (cfg-get $d $"($base).enabled" null) true).doc
     } else {
         if (confirm "Remove the probe rule?") { cfg-del $d $base } else { $d }
     }
@@ -641,20 +707,26 @@ def settings-thresholds [doc, at: int, name: string] {
 # Opened with `a` on the Arbiter page. Runs the whole editor as nested
 # dialogs, then hands back the arbiter rows so the page redraws.
 export def arbiter-settings [state] {
-    try { arbiter-settings-inner $state } catch {|err|
+    # The temp dir is created here so an error inside the editor still gets
+    # cleaned up — the catch is the only place that can.
+    let tmp = (mktemp -d | str trim)
+    let res = (try { arbiter-settings-inner $state $tmp } catch {|err|
+        rm -rf $tmp
         let why = ($err.msg | str trim)
         notice $"the settings editor failed: (clip $why 90)"
         arbiter-rows
-    }
+    })
+    $res
 }
 
-def arbiter-settings-inner [state] {
+def arbiter-settings-inner [state, tmp: string] {
     let cfg = (settings-config-path)
-    let tmp = (mktemp -d | str trim)
+    let defaults = (settings-defaults)
     cp $cfg ($tmp | path join "base.toml")
     mut doc = (open --raw $cfg | from toml)
     mut dirty = false
     loop {
+        let before = ($doc | to toml)
         ($doc | to toml | save -f ($tmp | path join "draft.toml"))
         let dirt = (if $dirty { "the draft has changes" } else { "no changes yet" })
         let items = [
@@ -668,47 +740,53 @@ def arbiter-settings-inner [state] {
         let choice = (pick $"Arbiter settings — ($cfg)" $items {|x| $x.label })
         let action = (try { $choice.action } catch { "quit" })
         if $action == "general" {
-            $doc = (settings-general $doc)
-            $dirty = true
+            $doc = (settings-general $doc $defaults)
         } else if $action == "providers" {
             $doc = (settings-providers $doc)
-            $dirty = true
         } else if $action == "schedule" {
             $doc = (settings-schedule $doc)
-            $dirty = true
         } else if $action == "apply" {
-            let draft = ($tmp | path join "draft.toml")
-            let base = ($tmp | path join "base.toml")
-            let check = (cli-capture "config" "apply" "--file" $draft "--base" $base "--dry-run")
-            if $check.exit_code != 0 {
-                notice $"the draft does not validate: (clip ($check.stderr | str trim) 80)"
-            } else if (confirm $"Apply the draft to ($cfg)? — the current file is kept as config.toml.bak") {
-                let res = (cli-capture "config" "apply" "--file" $draft "--base" $base)
-                if $res.exit_code == 0 {
-                    notice "applied — the previous file is kept as config.toml.bak"
-                    rm -rf $tmp
-                    return arbiter-rows
+            if not $dirty {
+                notice "nothing changed yet — the draft still matches the config"
+            } else {
+                let draft = ($tmp | path join "draft.toml")
+                let base = ($tmp | path join "base.toml")
+                let check = (cli-capture "config" "apply" "--file" $draft "--base" $base "--dry-run")
+                if $check.exit_code != 0 {
+                    notice $"the draft does not validate: (clip ($check.stderr | str trim) 80)"
+                } else if (confirm $"Apply the draft to ($cfg)? — the applied file loses comments; the current file is kept as config.toml.bak") {
+                    let res = (cli-capture "config" "apply" "--file" $draft "--base" $base)
+                    if $res.exit_code == 0 {
+                        notice "applied — the previous file is kept as config.toml.bak"
+                        rm -rf $tmp
+                        return arbiter-rows
+                    }
+                    notice $"apply failed: (clip ($res.stderr | str trim) 80)"
                 }
-                notice $"apply failed: (clip ($res.stderr | str trim) 80)"
             }
         } else if $action == "editfile" {
+            # Edit a copy, parse it, adopt it as the new draft AND base — the
+            # live file is only ever written by `config apply`.
             let editor = ($env.VISUAL? | default ($env.EDITOR? | default null))
             if $editor == null {
                 notice "no $VISUAL or $EDITOR configured"
             } else {
-                run-external $editor $cfg
-                let read = (try { {ok: true, doc: (open --raw $cfg | from toml)} } catch { {ok: false} })
+                let hand = ($tmp | path join "hand.toml")
+                $doc | to toml | save -f $hand
+                run-external $editor $hand
+                let read = (try { {ok: true, doc: (open --raw $hand | from toml)} } catch { {ok: false} })
                 if $read.ok {
                     $doc = $read.doc
-                    $dirty = true
+                    cp $hand ($tmp | path join "base.toml")
                 } else {
-                    notice "the file does not parse — keeping the draft"
+                    notice "the edited copy does not parse — keeping the draft"
                 }
             }
         } else {
             rm -rf $tmp
             return arbiter-rows
         }
+        if ($doc | to toml) != $before { $dirty = true }
     }
 }
 
@@ -1234,6 +1312,7 @@ export def arbiter-rows [] {
 # time is up (or earlier, with `c`).
 export def arbiter-fail [state] {
     let row = (highlighted $state "arbiter")
+    if (($row.provider? | default "") | str starts-with "(") { return arbiter-rows }
     let id = $row.provider
     let asked = (ask-text $"Mark ($id) down for how many minutes?" "60")
     if $asked == null { return arbiter-rows }
@@ -1247,6 +1326,7 @@ export def arbiter-fail [state] {
 # probe_interval_secs` set; the CLI says so when it is not.
 export def arbiter-hold [state] {
     let row = (highlighted $state "arbiter")
+    if (($row.provider? | default "") | str starts-with "(") { return arbiter-rows }
     cli arbiter fail $row.provider "--probe" "--reason" "held from the console until a probe passes" | ignore
     arbiter-rows
 }
@@ -1254,6 +1334,7 @@ export def arbiter-hold [state] {
 # `c` — back in now, whatever put it out.
 export def arbiter-clear [state] {
     let row = (highlighted $state "arbiter")
+    if (($row.provider? | default "") | str starts-with "(") { return arbiter-rows }
     cli arbiter fail $row.provider "--clear" | ignore
     arbiter-rows
 }
@@ -1269,6 +1350,7 @@ export def arbiter-probe [state] {
 
 def arbiter-probe-inner [state] {
     let row = (highlighted $state "arbiter")
+    if (($row.provider? | default "") | str starts-with "(") { return arbiter-rows }
     let id = $row.provider
     # No literal parentheses here: inside a $"…" string every (…) is a
     # command call — "(about 1 token)" would spawn an external `about`.
@@ -1289,6 +1371,7 @@ def arbiter-probe-inner [state] {
 # `s` — move one or more tracked sessions to the provider's model by hand.
 export def arbiter-switch [state] {
     let row = (highlighted $state "arbiter")
+    if (($row.provider? | default "") | str starts-with "(") { return arbiter-rows }
     let id = $row.provider
     let target = $row.target
     if ($target | is-empty) {
@@ -1455,8 +1538,8 @@ export def build [] {
     | tui bind o {|state| if ((seen-page) == 2) { arbiter-probe $state } }
     | tui bind s {|state| if ((seen-page) == 2) { arbiter-switch $state } }
     | tui bind a {|state| if ((seen-page) == 2) { arbiter-settings $state } }
-    | tui bind r {|state| page-rows $state }
-    | tui bind ctrl+r {|state| page-rows $state }
+    | tui bind r {|state| page-rows {page: (seen-page)} }
+    | tui bind ctrl+r {|state| page-rows {page: (seen-page)} }
     | tui bind tab {|state| aim-page $state }
     # Enter on a focused table submits the whole console — not what a
     # dashboard should do, so the key does nothing while a page's table has

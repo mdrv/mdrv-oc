@@ -1,5 +1,6 @@
-# A fake `mdrv-oc` for the console check: it answers the three reads the
-# console makes (queue, quota, arbiter status) without touching a daemon.
+# A fake `mdrv-oc` for the console check: it answers the four reads the
+# console makes (queue, quota, arbiter status, config path) without touching
+# a daemon.
 # FAKE_MODE = "fail" makes `arbiter status` exit 1 so the check can pin the
 # console's failure row. Run it through the sh shim console-check.nu writes
 # to a temp dir — the console launches $MDRV_OC_BIN as a plain executable.
@@ -28,7 +29,7 @@ def main [...rest] {
             decision: {
                 pick: null
                 candidates: []
-                schedule: ""
+                schedule: ($env.FAKE_ACTIVE? | default "")
                 window: ""
                 timezone: "UTC"
                 local_time: "-"

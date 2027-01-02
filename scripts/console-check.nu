@@ -57,7 +57,7 @@ let shim = ($tmp | path join "mdrv-oc")
 let fake = ($env.PWD | path join "scripts" "fake-mdrv-oc.nu")
 let cfg = ($tmp | path join "config.toml")
 "[arbiter]\nenabled = false\n\n[[arbiter.schedule]]\nname = \"day\"\nfrom = \"00:00\"\nto = \"24:00\"\norder = [\"zai-coding-plan\"]\n" | save -f $cfg
-$"#!/bin/sh\nexec nu --no-config-file ($fake) -- \"$@\"\n" | save -f $shim
+$"#!/bin/sh\nexec nu --no-config-file \"($fake)\" -- \"$@\"\n" | save -f $shim
 chmod +x $shim
 
 def expect [got: any, want: string, what: string] {
@@ -82,8 +82,8 @@ expect (nu --no-config-file -c 'use nu/console.nu; console arbiter-rows | get 0.
 expect (nu --no-config-file -c 'use nu/console.nu; console arbiter-rows | get 0.standing') "error" "broken arbiter"
 
 # 4. The schedule page reads the config through the fake and shows the
-# entry's plain-language detail; no active mark because the fake's status
-# carries no schedule.
+# entry's plain-language detail; with FAKE_ACTIVE the entry gains the ●
+# active mark, without it none does.
 expect (nu --no-config-file -c 'use nu/console.nu; console schedule-rows | get 0.name') "day" "schedule"
 expect (nu --no-config-file -c 'use nu/console.nu; console schedule-rows | get 0.days') "every day" "schedule"
 expect (nu --no-config-file -c 'use nu/console.nu; console schedule-rows | get 0.pick') "" "schedule"
@@ -93,6 +93,13 @@ for want in ["day — every day" "1st choice zai-coding-plan" "no per-provider l
         error make {msg: $"the schedule detail lost ($want)"}
     }
 }
+$env.FAKE_MODE = "ok"
+$env.FAKE_ACTIVE = "day"
+expect (nu --no-config-file -c 'use nu/console.nu; console schedule-rows | get 0.pick') "●" "schedule active mark"
+$env.FAKE_ACTIVE = null
+# cfg-set/cfg-del index lists numerically — schedule entries are lists.
+expect (nu --no-config-file -c 'use nu/console.nu; console cfg-set {a: {b: [1 2]}} "a.b.1" 9 | get a.b | to json --raw') "[1,9]" "cfg-set list index"
+expect (nu --no-config-file -c 'use nu/console.nu; console cfg-del {a: {b: [1 2]}} "a.b.0" | get a.b | to json --raw') "[2]" "cfg-del list index"
 
 rm -rf $tmp
 print 'console: ok'
