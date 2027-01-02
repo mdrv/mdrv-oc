@@ -29,6 +29,21 @@ const NEW_FILE: &str = concat!(
     "# Docs: https://github.com/mdrv/mdrv-oc#quota-configuration\n",
 );
 
+/// `config defaults` — print the built-in defaults as JSON, so a UI can
+/// show "what an unset key means" without copying the numbers anywhere
+/// else. This is the binary's own truth, not a second copy of it.
+pub(crate) fn cmd_config_defaults(out: Output) -> Result<()> {
+    let defaults = serde_json::to_value(mdrv_oc::config::Config::default())?;
+    out.emit(&defaults, || {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&defaults)
+                .unwrap_or_else(|_| "defaults could not be rendered".to_string())
+        )
+    });
+    Ok(())
+}
+
 /// `config apply --file DRAFT` — replace the file with a whole document,
 /// once it parses as a whole. `--base` names the untouched copy the draft
 /// was taken from: when the live file has changed since, nothing is

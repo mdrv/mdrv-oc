@@ -20,8 +20,8 @@ pub(crate) use arbiter::{
     cmd_arbiter_reset, cmd_arbiter_status, cmd_arbiter_switch,
 };
 pub(crate) use config::{
-    cmd_config_apply, cmd_config_edit, cmd_config_get, cmd_config_path, cmd_config_set,
-    cmd_config_unset,
+    cmd_config_apply, cmd_config_defaults, cmd_config_edit, cmd_config_get, cmd_config_path,
+    cmd_config_set, cmd_config_unset,
 };
 pub(crate) use project::{cmd_project_list, cmd_project_show};
 pub(crate) use prompt::{

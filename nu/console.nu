@@ -37,10 +37,28 @@ def cli-capture [...rest] {
     try { cli ...$rest | complete } catch { {exit_code: -1, stdout: "", stderr: ""} }
 }
 
-# The page the key belongs to. Binds are global: a key pressed on another
-# page must do nothing, and a hook that returns nothing changes no list.
+# The page a key belongs to. Binds are global: a key pressed on another page
+# must do nothing, and a hook that returns nothing changes no list.
+#
+# A bind hook's `$state.page` never updates on nu 0.118 — it stays at the
+# page the console opened on, even after built-in page switches and refresh
+# ticks (verified under a pty). The refresh hook, whose state IS current,
+# therefore publishes the page to a per-instance file, and binds read it:
+# `seen-page` is at most one tick behind what is on screen.
 def on-page [state, page: int] {
     ($state.page? | default 0) == $page
+}
+
+def page-file [] {
+    # $nu.temp-path does not exist on nu 0.118 — the cache dir plus the
+    # console's own pid keeps instances from reading each other's page.
+    $"($nu.cache-dir)/mdrv-oc-console-page-($nu.pid)"
+}
+
+def seen-page [] {
+    # `open` alone would hand an extensionless file to an external opener —
+    # raw text only.
+    try { open --raw (page-file) | into int } catch { 0 }
 }
 
 # The id of the table the current page shows. Focus does not follow a page
@@ -58,6 +76,8 @@ def page-table [state] {
 # the user cannot be doing anything deliberate with a table they cannot see.
 # A focused search box or text field is left alone.
 def aim-focus [state] {
+    # Publish the current page for the binds (their own state is stale).
+    let published = (try { $state.page? | default 0 | save -f (page-file) } catch { null })
     let want = (page-table $state)
     let focused = ($state.focused? | default "")
     if ($focused in ["queue" "providers" "arbiter"]) and ($focused != $want) {
@@ -80,8 +100,618 @@ def highlighted [state, id: string] {
     try { $state.values | get $id | get row } catch { $state.selected }
 }
 
-# ---------------------------------------------------------------- dialogs --
+# ------------------------------------------------------------ settings (M2) --
+# The settings editor: it edits a DRAFT of the config in a temp dir and lands
+# the whole file with `config apply --file DRAFT --base BASE`, which re-parses
+# and re-validates the document before touching the real one and keeps the
+# previous file as config.toml.bak. Nothing here writes the live file, and no
+# dialog ever names a key without saying what the key means.
 
+# The live config path, straight from the binary that opened the console.
+def settings-config-path [] {
+    let out = (cli-capture "config" "path")
+    if $out.exit_code != 0 { error make {msg: "config path failed — is mdrv-oc working?"} }
+    ($out.stdout | str trim)
+}
+
+def cfg-get [doc: any, path: string, default: any] {
+    # `get "a.b"` is a literal single-column lookup on nu 0.118 — split the
+    # dotted path and walk it one segment at a time. (reduce --fold's closure
+    # binds its parameters the other way round, hence the plain loop.)
+    mut cur = $doc
+    for p in ($path | split row ".") {
+        $cur = (try { $cur | get $p } catch { return $default })
+    }
+    $cur
+}
+
+# Set one dotted path. A key that is present but empty is not the same as one
+# that is absent — `timezone = ""` does not mean "the system's zone" — so
+# clearing a leaf is its own verb below.
+def cfg-set [doc: any, path: string, val: any] {
+    let parts = ($path | split row ".")
+    let head = ($parts | first)
+    if ($parts | length) == 1 { return ($doc | upsert $head $val) }
+    let sub = (try { $doc | get $head } catch { {} } | default {})
+    $doc | upsert $head (cfg-set $sub ($parts | skip 1 | str join ".") $val)
+}
+
+def cfg-del [doc: any, path: string] {
+    let parts = ($path | split row ".")
+    let head = ($parts | first)
+    if ($parts | length) == 1 { return (try { $doc | reject $head } catch { $doc }) }
+    let sub = (try { $doc | get $head } catch { {} } | default {})
+    $doc | upsert $head (cfg-del $sub ($parts | skip 1 | str join "."))
+}
+
+# Lists of tables (models, schedule entries, thresholds) are addressed by one
+# identifying field instead of a dotted path; these return indexes and lists.
+def list-with [rows: list, key: string, val: any] {
+    let hits = ($rows | enumerate | where {|e| (try { $e.item | get $key } catch { null }) == $val })
+    if ($hits | is-empty) { null } else { $hits | first | get index }
+}
+
+def list-replace [rows: list, key: string, val: any, patch: record] {
+    let at = (list-with $rows $key $val)
+    if $at == null { return $rows }
+    $rows | update $at {|row| $row | merge $patch }
+}
+
+def list-remove [rows: list, key: string, val: any] {
+    let at = (list-with $rows $key $val)
+    if $at == null { return $rows }
+    $rows | reject $at
+}
+
+def as-int [text] { try { $text | into int } catch { null } }
+def as-num [text] { try { $text | into float } catch { null } }
+
+# HH:MM, hour up to 24 (`to` may be 24:00 — the day wraps past midnight).
+def as-hhmm [text] {
+    let parts = ($text | split row ":")
+    if ($parts | length) != 2 { return null }
+    let h = (as-int ($parts | first))
+    let m = (as-int ($parts | last))
+    if $h == null or $m == null { return null }
+    if $h < 0 or $h > 24 or $m < 0 or $m > 59 { return null }
+    ($text | str trim)
+}
+
+# One text leaf. Empty input cancels; `blank_clears` makes an empty answer
+# remove the key instead.
+def settings-text [
+    doc, path: string, title: string, help: string, current: string,
+    parse: closure, blank_clears: bool,
+] {
+    let answer = (ask-text $"($title) — ($help)  [current: ($current)]" $current)
+    if $answer == null { return {doc: $doc, changed: false} }
+    if ($answer | str trim) == "" {
+        if not $blank_clears { return {doc: $doc, changed: false} }
+        return {doc: (cfg-del $doc $path), changed: true}
+    }
+    let val = (do $parse ($answer | str trim))
+    if $val == null {
+        notice $"not a valid value: ($answer)"
+        return {doc: $doc, changed: false}
+    }
+    {doc: (cfg-set $doc $path $val), changed: true}
+}
+
+def settings-int [doc, path: string, title: string, help: string] {
+    settings-text $doc $path $title $help (cfg-get $doc $path "-" | into string) {|x| as-int $x } false
+}
+
+def settings-num [doc, path: string, title: string, help: string] {
+    settings-text $doc $path $title $help (cfg-get $doc $path "-" | into string) {|x| as-num $x } false
+}
+
+# One Yes/No leaf: Yes sets `true` (or removes the key when that means on),
+# No clears it. `absent means on` stays invisible to the user — the question
+# carries the current value instead.
+def settings-bool [doc, path: string, title: string, current: bool] {
+    if (confirm $"($title) — currently ($current)") {
+        if $current { return {doc: $doc, changed: false} }
+        return {doc: (cfg-set $doc $path true), changed: true}
+    }
+    if not $current { return {doc: $doc, changed: false} }
+    {doc: (cfg-del $doc $path), changed: true}
+}
+
+# One choice leaf; the answer "remove" unsets the key so the built-in
+# default applies again.
+def settings-choice [doc, path: string, title: string, choices: list, current: string] {
+    let chosen = (pick $"($title) — currently ($current)" $choices {|x| $x })
+    if $chosen == null { return {doc: $doc, changed: false} }
+    if $chosen == $current { return {doc: $doc, changed: false} }
+    if $chosen == "remove" {
+        return {doc: (cfg-del $doc $path), changed: true}
+    }
+    {doc: (cfg-set $doc $path $chosen), changed: true}
+}
+
+# The `[arbiter]` table's own knobs.
+def settings-general [doc] {
+    mut d = $doc
+    loop {
+        let on = (cfg-get $d "arbiter.enabled" false)
+        let zone = (cfg-get $d "arbiter.timezone" "unset")
+        let agents = (cfg-get $d "arbiter.agents" [] | str join ", ")
+        let cooldown = (cfg-get $d "arbiter.manual_cooldown_secs" 1800)
+        let stay = (cfg-get $d "arbiter.min_stay_secs" 600)
+        let resume = (cfg-get $d "arbiter.resume_pct" 80.0)
+        let maxpct = (cfg-get $d "arbiter.default_max_pct" 95.0)
+        let eta = (cfg-get $d "arbiter.min_eta_minutes" 10.0)
+        let probe = (cfg-get $d "arbiter.probe_interval_secs" 0)
+        let items = [
+            {label: $"enabled — the arbiter steers at all  [currently ($on)]", action: "enabled"}
+            {label: $"timezone — IANA name; unset means the system's zone  [currently ($zone)]", action: "timezone"}
+            {label: $"agents — OpenCode agents the defaults are patched for  [currently ($agents)]", action: "agents"}
+            {label: $"manual_cooldown_secs — a hand-picked session is respected this long  [currently ($cooldown)]", action: "cooldown"}
+            {label: $"min_stay_secs — the shortest stay after a steer  [currently ($stay)]", action: "stay"}
+            {label: $"resume_pct — a held-out provider comes back under this percent used  [currently ($resume)]", action: "resume"}
+            {label: $"default_max_pct — a window counts as spent above this percent  [currently ($maxpct)]", action: "maxpct"}
+            {label: $"min_eta_minutes — runs-dry-soon means within this many minutes  [currently ($eta)]", action: "eta"}
+            {label: $"probe_interval_secs — test a held-down provider every N seconds, 0 = off  [currently ($probe)]", action: "probe_secs"}
+            {label: "back", action: null}
+        ]
+        let choice = (pick "Arbiter settings — the knobs" $items {|x| $x.label })
+        if $choice == null { return $d }
+        let act = ($choice.action? | default "back")
+        if $act == "back" { return $d }
+        let r = (match $act {
+            "enabled" => { settings-bool $d "arbiter.enabled" "The arbiter steers at all" $on }
+            "timezone" => { settings-text $d "arbiter.timezone" "Timezone" "an IANA name such as Asia/Jakarta; empty clears it" (cfg-get $d "arbiter.timezone" "") {|x| $x } true }
+            "agents" => { settings-agents $d }
+            "cooldown" => { settings-int $d "arbiter.manual_cooldown_secs" "Respect hand-picked sessions for" "seconds, at least 1" }
+            "stay" => { settings-int $d "arbiter.min_stay_secs" "Shortest stay after a steer" "seconds, at least 1" }
+            "resume" => { settings-num $d "arbiter.resume_pct" "A held-out provider returns under" "percent used, 0–100" }
+            "maxpct" => { settings-num $d "arbiter.default_max_pct" "A window counts as spent above" "percent used, 0–100" }
+            "eta" => { settings-num $d "arbiter.min_eta_minutes" "Runs-dry-soon means within" "minutes, 0 or more" }
+            "probe_secs" => { settings-int $d "arbiter.probe_interval_secs" "Test a held-down provider every" "seconds; 0 = off, otherwise at least 5" }
+            _ => { {doc: $d, changed: false} }
+        })
+        $d = $r.doc
+    }
+}
+
+def settings-agents [doc] {
+    let current = (cfg-get $doc "arbiter.agents" [] | str join ", ")
+    let answer = (ask-text $"Agents the defaults are patched for — comma-separated  [current: ($current)]" $current)
+    if $answer == null { return {doc: $doc, changed: false} }
+    let vals = ($answer | str trim | split row "," | each {|x| $x | str trim } | where {|x| $x != "" })
+    if ($vals | is-empty) { return {doc: $doc, changed: false} }
+    {doc: (cfg-set $doc "arbiter.agents" $vals), changed: true}
+}
+
+# ---------------------------------------------------------------- providers --
+
+def settings-providers [doc] {
+    mut d = $doc
+    loop {
+        let ids = (cfg-get $d "arbiter.providers" {} | columns | sort)
+        if ($ids | is-empty) {
+            notice "no [arbiter.providers.<id>] entries to edit"
+            return $d
+        }
+        let choice = (pick "Which provider?" ($ids | append "(back)") {|x| $x })
+        if $choice == null or $choice == "(back)" { return $d }
+        $d = (settings-provider-menu $d $choice)
+    }
+}
+
+def settings-provider-menu [doc, id: string] {
+    mut d = $doc
+    let base = $"arbiter.providers.($id)"
+    loop {
+        let en = (cfg-get $d $"($base).enabled" null)
+        let shown_en = (if $en == null { "default (on)" } else if $en { "on" } else { "off" })
+        let sw = (cfg-get $d $"($base).switch_provider" "unset")
+        let n_models = (cfg-get $d $"($base).models" [] | length)
+        let n_windows = (cfg-get $d $"($base).windows" {} | columns | length)
+        let has_burn = (cfg-get $d $"($base).burn" null) != null
+        let has_probe = (cfg-get $d $"($base).probe" null) != null
+        let burn_shown = (if $has_burn { "set" } else { "unset" })
+        let probe_shown = (if $has_probe { "set" } else { "unset" })
+        let items = [
+            {label: $"enabled — does this provider participate at all  [currently ($shown_en)]", action: "enabled"}
+            {label: $"switch_provider — the OpenCode provider id its models live under  [currently ($sw)]", action: "switch"}
+            {label: $"models — allowlist and tiers  [currently ($n_models)]", action: "models"}
+            {label: $"windows — per-window spend limits  [currently ($n_windows)]", action: "windows"}
+            {label: $"burn — use a window down before it resets  [currently ($burn_shown)]", action: "burn"}
+            {label: $"probe — how recovery is proven  [currently ($probe_shown)]", action: "probe"}
+            {label: "remove this provider", action: "remove"}
+            {label: "back", action: null}
+        ]
+        let choice = (pick $"Provider ($id)" $items {|x| $x.label })
+        if $choice == null { return $d }
+        let action = ($choice.action? | default null)
+        if $action == null { return $d }
+        if $action == "remove" {
+            if (confirm $"Remove [arbiter.providers.($id)] entirely?") {
+                return (cfg-del $d $"arbiter.providers.($id)")
+            }
+        } else {
+            let r = (match $action {
+                "enabled" => { settings-bool $d $"($base).enabled" "This provider participates" (cfg-get $d $"($base).enabled" true) }
+                "switch" => { settings-text $d $"($base).switch_provider" "Switch provider" "an OpenCode provider id; empty clears it" (cfg-get $d $"($base).switch_provider" "") {|x| $x } true }
+                "models" => { {doc: (settings-models $d $id), changed: false} }
+                "windows" => { {doc: (settings-windows $d $id), changed: false} }
+                "burn" => { {doc: (settings-burn $d $id), changed: false} }
+                "probe" => { {doc: (settings-probe $d $id), changed: false} }
+                _ => { {doc: $d, changed: false} }
+            })
+            $d = $r.doc
+        }
+    }
+}
+
+def settings-models [doc, id: string] {
+    mut d = $doc
+    let base = $"arbiter.providers.($id).models"
+    loop {
+        let models = (cfg-get $d $base [])
+        let items = ($models | each {|m|
+            let tier = (if ($m.tier? | default "default") == "flagship" { "flagship tier" } else { "default tier" })
+            {label: $"($m.id) — ($tier)", id: $m.id}
+        })
+        let items = ($items | append {label: "add a model", id: null} | append {label: "back", id: "(back)"})
+        let choice = (pick $"Models of ($id)" $items {|x| $x.label })
+        let cid = (try { $choice.id } catch { "(back)" })
+        if $cid == "(back)" { return $d }
+        if $cid == null {
+            let answer = (ask-text "New model id — the id under the switch provider")
+            if $answer == null or ($answer | str trim) == "" { continue }
+            let tier = (pick "Tier?" ["default" "flagship"] {|x| $x })
+            if $tier == null { continue }
+            let updated = ((cfg-get $d $base []) | append {id: ($answer | str trim), tier: $tier})
+            $d = (cfg-set $d $base $updated)
+        } else {
+            let m = (cfg-get $d $base [] | where {|x| $x.id == $cid } | first)
+            let tier = ($m.tier? | default "default")
+            let what = (pick $"Model ($cid) — currently ($tier) tier" ["change tier" "remove this model" "(back)"] {|x| $x })
+            if $what == "change tier" {
+                let tier = (pick "Tier?" ["default" "flagship"] {|x| $x })
+                if $tier != null and $tier != ($m.tier? | default "default") {
+                    let updated = (list-replace (cfg-get $d $base []) "id" $cid {tier: $tier})
+                    $d = (cfg-set $d $base $updated)
+                }
+            } else if $what == "remove this model" {
+                if (confirm $"Remove model ($cid)?") {
+                    let updated = (list-remove (cfg-get $d $base []) "id" $cid)
+                    $d = (cfg-set $d $base $updated)
+                }
+            }
+        }
+    }
+}
+
+def settings-windows [doc, id: string] {
+    mut d = $doc
+    let base = $"arbiter.providers.($id).windows"
+    loop {
+        let names = (cfg-get $d $base {} | columns | sort)
+        let choice = (pick $"Windows of ($id)" ($names | append "add a window" | append "(back)") {|x| $x })
+        if $choice == null or $choice == "(back)" { return $d }
+        if $choice == "add a window" {
+            let name = (ask-text "New window name — as the quota source reports it, e.g. 5h")
+            if $name == null or ($name | str trim) == "" { continue }
+            let answer = (ask-text $"Spent limit for the ($name) window — percent used, 0–100")
+            let maxpct = (as-num ($answer | default "" | str trim))
+            if $maxpct == null { continue }
+            $d = (cfg-set $d $"($base).($name | str trim)" {max_pct: $maxpct})
+        } else {
+            let wbase = $"($base).($choice)"
+            let what = (pick $"Window ($choice) of ($id)" [
+                "max_pct — count the window spent above this percent used"
+                "min_remaining — or when less than this is left, such as 0.50 usd"
+                "measure — what min_remaining counts: auto, pct or remaining"
+                "remove this window"
+                "(back)"
+            ] {|x| $x })
+            if $what == null or $what == "(back)" { continue }
+            if $what =~ '^max_pct' {
+                let r = (settings-num $d $"($wbase).max_pct" "Spent limit" "percent used, 0–100")
+                $d = $r.doc
+            } else if $what =~ '^min_remaining' {
+                let r = (settings-text $d $"($wbase).min_remaining" "Runs dry at" "an amount such as 0.50 usd; empty clears it" (cfg-get $d $"($wbase).min_remaining" "") {|x| $x } true)
+                $d = $r.doc
+            } else if $what =~ '^measure' {
+                let r = (settings-choice $d $"($wbase).measure" "What min_remaining counts" ["auto" "pct" "remaining" "remove"] (cfg-get $d $"($wbase).measure" "auto"))
+                $d = $r.doc
+            } else {
+                if (confirm $"Remove window ($choice)?") {
+                    $d = (cfg-del $d $wbase)
+                }
+            }
+        }
+    }
+}
+
+def settings-burn [doc, id: string] {
+    mut d = $doc
+    let base = $"arbiter.providers.($id).burn"
+    let windows = (cfg-get $doc $"arbiter.providers.($id).windows" {} | columns | sort)
+    let rule = (cfg-get $d $base null)
+    if $rule == null {
+        let items = ["add a burn rule — use the window down before it resets" "(back)"]
+        let what = (pick $"Burn rule of ($id) — none yet" $items {|x| $x })
+        if $what != "add a burn rule — use the window down before it resets" { return $d }
+        if ($windows | is-empty) {
+            notice $"($id) has no windows — a burn rule needs one"
+            return $d
+        }
+        let window = (pick "Which window burns?" $windows {|x| $x })
+        if $window == null { return $d }
+        let hours_answer = (ask-text "Burn when the reset is within how many hours?")
+        let hours = (as-num ($hours_answer | default "" | str trim))
+        if $hours == null or $hours <= 0 { notice "hours must be a positive number"; return $d }
+        let used_answer = (ask-text "…and no more than this percent used?")
+        let used = (as-num ($used_answer | default "" | str trim))
+        if $used == null or $used <= 0 or $used > 100 { notice "used_max_pct must be above 0 and at most 100"; return $d }
+        return (cfg-set $d $base {window: $window, hours: $hours, used_max_pct: $used})
+    }
+    let what = (pick $"Burn rule of ($id) — the ($rule.window?) window, ($rule.hours?) h, under ($rule.used_max_pct?)% used" [
+        "window — which window burns"
+        "hours — burn when the reset is within this many hours"
+        "used_max_pct — and no more than this percent used"
+        "remove the burn rule"
+        "(back)"
+    ] {|x| $x })
+    if $what == null or $what == "(back)" { return $d }
+    if $what =~ '^window' {
+        let r = (settings-text $d $"($base).window" "Which window burns" "one of: ($windows | str join ', ')" ($rule.window? | default "") {|x| $x } false)
+        $r.doc
+    } else if $what =~ '^hours' {
+        (settings-num $d $"($base).hours" "Burn when the reset is within" "hours, a positive number").doc
+    } else if $what =~ '^used' {
+        (settings-num $d $"($base).used_max_pct" "No more than this percent used" "0–100, 100 burns the whole window").doc
+    } else {
+        if (confirm "Remove the burn rule?") { cfg-del $d $base } else { $d }
+    }
+}
+
+def settings-probe [doc, id: string] {
+    mut d = $doc
+    let base = $"arbiter.providers.($id).probe"
+    let has = (cfg-get $d $base null) != null
+    if not $has {
+        let what = (pick $"Probe rule of ($id) — none yet" ["add a probe rule — prove recovery with a real request" "(back)"] {|x| $x })
+        if $what == null or $what == "(back)" { return $d }
+        return (cfg-set $d $base {kind: "chat"})
+    }
+    let what = (pick $"Probe rule of ($id)" [
+        "kind — a 1-token completion (chat) or the 0-token model list (models)"
+        "model — which model the probe names; empty = the allowlist default"
+        "url — the endpoint; empty = OpenCode's or a known one"
+        "enabled — probe this provider at all"
+        "remove the probe rule"
+        "(back)"
+    ] {|x| $x })
+    if $what == null or $what == "(back)" { return $d }
+    if $what =~ '^kind' {
+        (settings-choice $d $"($base).kind" "The request a probe sends" ["chat" "models" "remove"] (cfg-get $d $"($base).kind" "chat")).doc
+    } else if $what =~ '^model' {
+        (settings-text $d $"($base).model" "Probe model" "a model id; empty clears it" (cfg-get $d $"($base).model" "") {|x| $x } true).doc
+    } else if $what =~ '^url' {
+        (settings-text $d $"($base).url" "Probe endpoint" "a base url; empty clears it" (cfg-get $d $"($base).url" "") {|x| $x } true).doc
+    } else if $what =~ '^enabled' {
+        (settings-bool $d $"($base).enabled" "Probe this provider" (cfg-get $d $"($base).enabled" true)).doc
+    } else {
+        if (confirm "Remove the probe rule?") { cfg-del $d $base } else { $d }
+    }
+}
+
+# ----------------------------------------------------------------- schedule --
+
+def settings-schedule [doc] {
+    mut d = $doc
+    loop {
+        let entries = (cfg-get $d "arbiter.schedule" [])
+        let names = ($entries | each {|e| $e.name? | default "?" })
+        let choice = (pick "Schedule entries" ($names | append "add an entry" | append "(back)") {|x| $x })
+        if $choice == null or $choice == "(back)" { return $d }
+        if $choice == "add an entry" {
+            let r = (settings-entry-add $d)
+            $d = $r.doc
+        } else {
+            $d = (settings-entry-menu $d $choice)
+        }
+    }
+}
+
+def settings-entry-add [doc] {
+    let name_answer = (ask-text "Entry name — a short label shown in status, e.g. weekday-day")
+    if $name_answer == null or ($name_answer | str trim) == "" { return {doc: $doc, changed: false} }
+    let name = ($name_answer | str trim)
+    let from = (settings-ask-hhmm $doc "from" "the entry starts at")
+    if $from == null { return {doc: $doc, changed: false} }
+    let to = (settings-ask-hhmm $doc "to" "the entry ends at; 24:00 runs past midnight")
+    if $to == null { return {doc: $doc, changed: false} }
+    let ids = (cfg-get $doc "arbiter.providers" {} | columns | sort)
+    let order = (pick $"Order — pick the providers in priority order for ($name) ($from)–($to)" $ids {|x| $x } true)
+    if ($order | is-empty) { notice "an entry needs at least one provider in its order"; return {doc: $doc, changed: false} }
+    let days = (pick "Days — leave all unchecked for every day" ["mon" "tue" "wed" "thu" "fri" "sat" "sun"] {|x| $x } true)
+    mut entry = {name: $name, from: $from, to: $to, order: $order}
+    if not ($days | is-empty) { $entry = ($entry | insert days $days) }
+    {doc: (cfg-set $doc "arbiter.schedule" ((cfg-get $doc "arbiter.schedule" []) | append $entry)), changed: true}
+}
+
+def settings-ask-hhmm [doc, which: string, help: string] {
+    let answer = (ask-text $"($which) — ($help), HH:MM")
+    if $answer == null { return null }
+    let val = (as-hhmm ($answer | str trim))
+    if $val == null { notice $"not a time: ($answer)" }
+    $val
+}
+
+def settings-entry-menu [doc, name: string] {
+    mut d = $doc
+    loop {
+        let entries = (cfg-get $d "arbiter.schedule" [])
+        let at = (list-with $entries "name" $name)
+        if $at == null { return $d }
+        let entry = ($entries | get $at)
+        let days = (if ($entry.days? | default [] | is-empty) { "every day" } else { $entry.days | str join "," })
+        let from = ($entry.from? | default "?")
+        let to = ($entry.to? | default "?")
+        let shown_order = ($entry.order? | default [] | str join " > ")
+        let what = (pick $"Entry ($name) — ($days), ($from)–($to), order ($shown_order)" [
+            "from — the entry starts at"
+            "to — the entry ends at; 24:00 runs past midnight"
+            "days — which days it covers"
+            "order — the provider priority inside the entry"
+            "thresholds — per-provider, per-window overrides"
+            "remove this entry"
+            "(back)"
+        ] {|x| $x })
+        if $what == null or $what == "(back)" { return $d }
+        if $what =~ '^from' {
+            let val = (settings-ask-hhmm $d "from" "the entry starts at")
+            if $val != null { $d = (cfg-set $d $"arbiter.schedule.($at).from" $val) }
+        } else if $what =~ '^to' {
+            let val = (settings-ask-hhmm $d "to" "the entry ends at; 24:00 runs past midnight")
+            if $val != null { $d = (cfg-set $d $"arbiter.schedule.($at).to" $val) }
+        } else if $what =~ '^days' {
+            let days = (pick "Days — leave all unchecked for every day" ["mon" "tue" "wed" "thu" "fri" "sat" "sun"] {|x| $x } true)
+            if ($days | is-empty) {
+                $d = (cfg-del $d $"arbiter.schedule.($at).days")
+            } else {
+                $d = (cfg-set $d $"arbiter.schedule.($at).days" $days)
+            }
+        } else if $what =~ '^order' {
+            let ids = (cfg-get $d "arbiter.providers" {} | columns | sort)
+            let order = (pick $"Order for ($name) — in priority order" $ids {|x| $x } true)
+            if not ($order | is-empty) { $d = (cfg-set $d $"arbiter.schedule.($at).order" $order) }
+        } else if $what =~ '^thresholds' {
+            $d = (settings-thresholds $d $at $name)
+        } else {
+            if (confirm $"Remove entry ($name)?") { return (cfg-set $d "arbiter.schedule" (list-remove $entries "name" $name)) }
+        }
+    }
+}
+
+def settings-thresholds [doc, at: int, name: string] {
+    mut d = $doc
+    loop {
+        let ids = (cfg-get $d "arbiter.providers" {} | columns | sort)
+        let choice = (pick $"Thresholds of ($name) — which provider?" ($ids | append "(back)") {|x| $x })
+        if $choice == null or $choice == "(back)" { return $d }
+        let windows = (cfg-get $d $"arbiter.providers.($choice).windows" {} | columns | sort)
+        if ($windows | is-empty) { notice $"($choice) has no windows to threshold"; continue }
+        let window = (pick $"Which window of ($choice)?" ($windows | append "add a threshold" | append "(back)") {|x| $x })
+        if $window == null or $window == "(back)" { continue }
+        let tbase = $"arbiter.schedule.($at).thresholds.($choice).windows.($window)"
+        if $window == "add a threshold" {
+            let target = (pick "Which provider?" $ids {|x| $x })
+            if $target == null { continue }
+            let wins = (cfg-get $d $"arbiter.providers.($target).windows" {} | columns | sort)
+            if ($wins | is-empty) { notice $"($target) has no windows"; continue }
+            let win = (pick "Which window?" $wins {|x| $x })
+            if $win == null { continue }
+            let answer = (ask-text $"Spent limit for ($target)'s ($win) window inside ($name) — percent used")
+            let maxpct = (as-num ($answer | default "" | str trim))
+            if $maxpct == null { notice $"not a number: ($answer)"; continue }
+            $d = (cfg-set $d $"arbiter.schedule.($at).thresholds.($target).windows.($win)" {max_pct: $maxpct})
+        } else {
+            let what = (pick $"Threshold — ($choice) · ($window)" [
+                "max_pct — count the window spent above this percent"
+                "min_remaining — or when less than this is left"
+                "remove this threshold"
+                "(back)"
+            ] {|x| $x })
+            if $what == null or $what == "(back)" { continue }
+            if $what =~ '^max_pct' {
+                let r = (settings-num $d $"($tbase).max_pct" "Spent limit" "percent used, 0–100")
+                $d = $r.doc
+            } else if $what =~ '^min_remaining' {
+                let r = (settings-text $d $"($tbase).min_remaining" "Runs dry at" "an amount such as 0.50 usd; empty clears it" (cfg-get $d $"($tbase).min_remaining" "") {|x| $x } true)
+                $d = $r.doc
+            } else {
+                if (confirm $"Remove the ($window) threshold of ($choice)?") {
+                    $d = (cfg-del $d $tbase)
+                }
+            }
+        }
+    }
+}
+
+# ------------------------------------------------------------------ landing --
+
+# Opened with `a` on the Arbiter page. Runs the whole editor as nested
+# dialogs, then hands back the arbiter rows so the page redraws.
+export def arbiter-settings [state] {
+    try { arbiter-settings-inner $state } catch {|err|
+        let why = ($err.msg | str trim)
+        notice $"the settings editor failed: (clip $why 90)"
+        arbiter-rows
+    }
+}
+
+def arbiter-settings-inner [state] {
+    let cfg = (settings-config-path)
+    let tmp = (mktemp -d | str trim)
+    cp $cfg ($tmp | path join "base.toml")
+    mut doc = (open --raw $cfg | from toml)
+    mut dirty = false
+    loop {
+        ($doc | to toml | save -f ($tmp | path join "draft.toml"))
+        let dirt = (if $dirty { "the draft has changes" } else { "no changes yet" })
+        let items = [
+            {label: "general — the arbiter's own knobs", action: "general"}
+            {label: "providers — models, windows, burn, probe per provider", action: "providers"}
+            {label: "schedule — entries, order, thresholds", action: "schedule"}
+            {label: $"apply the draft — validate first, keep the old file as config.toml.bak  [($dirt)]", action: "apply"}
+            {label: "edit the whole file in $EDITOR instead", action: "editfile"}
+            {label: "back to the console — discards the draft", action: "quit"}
+        ]
+        let choice = (pick $"Arbiter settings — ($cfg)" $items {|x| $x.label })
+        let action = (try { $choice.action } catch { "quit" })
+        if $action == "general" {
+            $doc = (settings-general $doc)
+            $dirty = true
+        } else if $action == "providers" {
+            $doc = (settings-providers $doc)
+            $dirty = true
+        } else if $action == "schedule" {
+            $doc = (settings-schedule $doc)
+            $dirty = true
+        } else if $action == "apply" {
+            let draft = ($tmp | path join "draft.toml")
+            let base = ($tmp | path join "base.toml")
+            let check = (cli-capture "config" "apply" "--file" $draft "--base" $base "--dry-run")
+            if $check.exit_code != 0 {
+                notice $"the draft does not validate: (clip ($check.stderr | str trim) 80)"
+            } else if (confirm $"Apply the draft to ($cfg)? — the current file is kept as config.toml.bak") {
+                let res = (cli-capture "config" "apply" "--file" $draft "--base" $base)
+                if $res.exit_code == 0 {
+                    notice "applied — the previous file is kept as config.toml.bak"
+                    rm -rf $tmp
+                    return arbiter-rows
+                }
+                notice $"apply failed: (clip ($res.stderr | str trim) 80)"
+            }
+        } else if $action == "editfile" {
+            let editor = ($env.VISUAL? | default ($env.EDITOR? | default null))
+            if $editor == null {
+                notice "no $VISUAL or $EDITOR configured"
+            } else {
+                run-external $editor $cfg
+                let read = (try { {ok: true, doc: (open --raw $cfg | from toml)} } catch { {ok: false} })
+                if $read.ok {
+                    $doc = $read.doc
+                    $dirty = true
+                } else {
+                    notice "the file does not parse — keeping the draft"
+                }
+            }
+        } else {
+            rm -rf $tmp
+            return arbiter-rows
+        }
+    }
+}
+
+# ---------------------------------------------------------------- dialogs --
 # A key hook may open a `tui run --dialog` of its own (Nushell 0.118): the
 # result record comes back into the hook and the main TUI carries on. Esc
 # closes a dialog without an answer (its action is then "quit").
@@ -728,18 +1358,19 @@ export def build [] {
               ])
         ]
     | tui search --bind /
-    | tui bind d {|state| if (on-page $state 0) { cancel $state } }
+    | tui bind d {|state| if ((seen-page) == 0) { cancel $state } }
     | tui bind f {|state|
-        if (on-page $state 2) { arbiter-fail $state } else { fire-now $state }
+        if ((seen-page) == 2) { arbiter-fail $state } else { fire-now $state }
     }
-    | tui bind e {|state| if (on-page $state 0) { edit-text $state } }
-    | tui bind "+" {|state| if (on-page $state 0) { nudge $state 15 } }
-    | tui bind "=" {|state| if (on-page $state 0) { nudge $state 15 } }
-    | tui bind "-" {|state| if (on-page $state 0) { nudge $state (-15) } }
-    | tui bind p {|state| if (on-page $state 2) { arbiter-hold $state } }
-    | tui bind c {|state| if (on-page $state 2) { arbiter-clear $state } }
-    | tui bind o {|state| if (on-page $state 2) { arbiter-probe $state } }
-    | tui bind s {|state| if (on-page $state 2) { arbiter-switch $state } }
+    | tui bind e {|state| if ((seen-page) == 0) { edit-text $state } }
+    | tui bind "+" {|state| if ((seen-page) == 0) { nudge $state 15 } }
+    | tui bind "=" {|state| if ((seen-page) == 0) { nudge $state 15 } }
+    | tui bind "-" {|state| if ((seen-page) == 0) { nudge $state (-15) } }
+    | tui bind p {|state| if ((seen-page) == 2) { arbiter-hold $state } }
+    | tui bind c {|state| if ((seen-page) == 2) { arbiter-clear $state } }
+    | tui bind o {|state| if ((seen-page) == 2) { arbiter-probe $state } }
+    | tui bind s {|state| if ((seen-page) == 2) { arbiter-switch $state } }
+    | tui bind a {|state| if ((seen-page) == 2) { arbiter-settings $state } }
     | tui bind r {|state| page-rows $state }
     | tui bind ctrl+r {|state| page-rows $state }
     | tui bind tab {|state| aim-page $state }
@@ -750,7 +1381,7 @@ export def build [] {
     | tui bind enter --when queue {|state| null }
     | tui bind enter --when providers {|state| null }
     | tui bind enter --when arbiter {|state| null }
-    | tui label --status "1 Queue  2 Quota  3 Arbiter · / filter · tab aim · r refresh · q quit"
+    | tui label --status "1 Queue  2 Quota  3 Arbiter · / filter · a settings · tab aim · r refresh · q quit"
 }
 
 def main [] {
