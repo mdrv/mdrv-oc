@@ -14,7 +14,7 @@ cd ($env.FILE_PWD | path dirname) # repo root
 # 1. The page tree builds: every widget id is in the tree, and each page
 # renders its own table's headers (a `tui debug` shows only the active page).
 let ids = (nu --no-config-file -c 'use nu/console.nu; console build | debug')
-for want in ["queue" "providers" "arbiter" "quota" "search-0"] {
+for want in ["queue" "providers" "arbiter" "schedule" "quota" "search-0"] {
     if not ($ids | str contains $want) {
         error make {msg: $"the console widget tree lost ($want)"}
     }
@@ -33,6 +33,14 @@ for want in ["provider" "health" "standing"] {
 }
 let screen2 = (nu --no-config-file -c
     'use nu/console.nu; [[due id prompt]; ["-" "-" "-"]] | console build | tui debug --size [120 30] --keys [2] | get screen')
+let screen4 = (nu --no-config-file -c
+    'use nu/console.nu; [[due id prompt]; ["-" "-" "-"]] | console build | tui debug --size [120 30] --keys [4] | get screen')
+for want in ["name" "order"] {
+    if not ($screen4 | str contains $want) {
+        error make {msg: $"the console Schedule page lost ($want)"}
+    }
+}
+
 # The 38-wide split elides narrow headers ("provi", "inter"), so pin the
 # columns that render in full.
 for want in ["warn" "stop"] {
@@ -42,10 +50,13 @@ for want in ["warn" "stop"] {
 }
 
 # A fake mdrv-oc behind a sh shim — the console launches $MDRV_OC_BIN as a
-# plain executable, so the nu script alone cannot be the target.
+# plain executable, so the nu script alone cannot be the target. FAKE_CONFIG
+# is the config fixture the schedule page reads through `config path`.
 let tmp = (mktemp -d)
 let shim = ($tmp | path join "mdrv-oc")
 let fake = ($env.PWD | path join "scripts" "fake-mdrv-oc.nu")
+let cfg = ($tmp | path join "config.toml")
+"[arbiter]\nenabled = false\n\n[[arbiter.schedule]]\nname = \"day\"\nfrom = \"00:00\"\nto = \"24:00\"\norder = [\"zai-coding-plan\"]\n" | save -f $cfg
 $"#!/bin/sh\nexec nu --no-config-file ($fake) -- \"$@\"\n" | save -f $shim
 chmod +x $shim
 
@@ -56,6 +67,7 @@ def expect [got: any, want: string, what: string] {
 }
 
 $env.MDRV_OC_BIN = $shim
+$env.FAKE_CONFIG = $cfg
 
 # 2. The three reads answer — with nothing behind the fake, each page shows
 # its placeholder so the table never goes empty (an empty list cannot take
@@ -68,6 +80,19 @@ expect (nu --no-config-file -c 'use nu/console.nu; console arbiter-rows | get 0.
 $env.FAKE_MODE = "fail"
 expect (nu --no-config-file -c 'use nu/console.nu; console arbiter-rows | get 0.provider') "(arbiter status failed)" "broken arbiter"
 expect (nu --no-config-file -c 'use nu/console.nu; console arbiter-rows | get 0.standing') "error" "broken arbiter"
+
+# 4. The schedule page reads the config through the fake and shows the
+# entry's plain-language detail; no active mark because the fake's status
+# carries no schedule.
+expect (nu --no-config-file -c 'use nu/console.nu; console schedule-rows | get 0.name') "day" "schedule"
+expect (nu --no-config-file -c 'use nu/console.nu; console schedule-rows | get 0.days') "every day" "schedule"
+expect (nu --no-config-file -c 'use nu/console.nu; console schedule-rows | get 0.pick') "" "schedule"
+let detail = (nu --no-config-file -c 'use nu/console.nu; console schedule-rows | get 0.text')
+for want in ["day — every day" "1st choice zai-coding-plan" "no per-provider limits"] {
+    if not ($detail | str contains $want) {
+        error make {msg: $"the schedule detail lost ($want)"}
+    }
+}
 
 rm -rf $tmp
 print 'console: ok'

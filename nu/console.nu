@@ -68,6 +68,7 @@ def page-table [state] {
     match ($state.page? | default 0) {
         1 => "providers"
         2 => "arbiter"
+        3 => "schedule"
         _ => "queue"
     }
 }
@@ -80,7 +81,7 @@ def aim-focus [state] {
     let published = (try { $state.page? | default 0 | save -f (page-file) } catch { null })
     let want = (page-table $state)
     let focused = ($state.focused? | default "")
-    if ($focused in ["queue" "providers" "arbiter"]) and ($focused != $want) {
+    if ($focused in ["queue" "providers" "arbiter" "schedule"]) and ($focused != $want) {
         {action: focus, id: $want}
     } else {
         page-rows $state
@@ -1310,11 +1311,85 @@ export def page-rows [state] {
     match ($state.page? | default 0) {
         1 => { quota-rows }
         2 => { arbiter-rows }
+        3 => { schedule-rows }
         _ => { rows }
     }
 }
 
 # -------------------------------------------------------------- the tree --
+
+# --------------------------------------------------------------- schedule --
+# A read-only, human-readable view of [[arbiter.schedule]]: every entry, when
+# it is in force, what it orders, and its per-window limits — with ● marking
+# the entry the arbiter is using right now. The schedule lives in the config
+# file; the active entry comes from the daemon's status.
+
+def schedule-detail [e] {
+    let name = ($e.name? | default "?")
+    let days = ($e.days? | default [])
+    let days_text = (if ($days | is-empty) { "every day" } else { $days | str join ", " })
+    let span = ($e.from? | default "?")
+    let to = ($e.to? | default "?")
+    let order = ($e.order? | default [])
+    let parts = ($order | enumerate | each {|ix|
+        let ord = (ordinal ($ix.index + 1))
+        $"($ord) choice ($ix.item)"
+    })
+    let order_text = (if ($parts | is-empty) { "no providers ordered" } else { $parts | str join ", " })
+    let th = ($e.thresholds? | default {})
+    let th_lines = ($th | items {|provider, spec|
+        let wins = ($spec.windows? | default {})
+        let wlines = ($wins | items {|wname, w|
+            let cap = ($w.max_pct? | default null)
+            let floor = ($w.min_remaining? | default null)
+            let cap_text = (if $cap == null { "" } else { $" at most ($cap)% used" })
+            let floor_text = (if $floor == null { "" } else { $" at least ($floor) left" })
+            $"its ($wname) window($cap_text)($floor_text)"
+        })
+        if ($wlines | is-empty) {
+            $"($provider): no window limits"
+        } else {
+            $"($provider): ($wlines | str join "; ")"
+        }
+    })
+    let th_text = (if ($th_lines | is-empty) { "no per-provider limits" } else { $th_lines | str join "
+" })
+    [
+        $"($name) — ($days_text), ($span)–($to)"
+        $"order: ($order_text)"
+        $"window limits: ($th_text)"
+    ] | str join "
+"
+}
+
+export def schedule-rows [] {
+    let out = (cli-capture "config" "path")
+    if $out.exit_code != 0 {
+        let why = (clip ($out.stderr | str trim) 120)
+        return [{pick: "", name: "(config unreadable)", span: "", days: "", order: "", text: $why}]
+    }
+    let path = ($out.stdout | str trim)
+    let entries = (try { open --raw $path | from toml | get arbiter.schedule } catch { [] })
+    if ($entries | is-empty) {
+        return [{pick: "", name: "(no schedule entries)", span: "", days: "", order: "", text: "The config has no [[arbiter.schedule]] entries — the arbiter has no time-based policy to show."}]
+    }
+    let active = (try { (arbiter-status).decision?.schedule? } catch { "" } | default "")
+    $entries | each {|e|
+        let days = ($e.days? | default [])
+        let days_text = (if ($days | is-empty) { "every day" } else { $days | str join ", " })
+        let order = ($e.order? | default [])
+        let order_text = (if ($order | is-empty) { "—" } else { $order | str join " > " })
+        let name = ($e.name? | default "?")
+        {
+            pick: (if $name == $active { "●" } else { "" })
+            name: $name
+            span: $"($e.from? | default "?")–($e.to? | default "?")"
+            days: $days_text
+            order: $order_text
+            text: (schedule-detail $e)
+        }
+    }
+}
 
 # The widget tree, without `tui run`, so `tui debug` can drive it headless.
 # Three pages; keys 1/2/3 or `[`/`]` switch. Binds are global, so each one
@@ -1357,6 +1432,15 @@ export def build [] {
                   ])
               ])
         ]
+    | tui tab "Schedule" [
+            (tui split --vertical --sizes [1 1fr] [
+                (tui label --data "● marks the entry the arbiter is using right now")
+                (tui split --sizes [55 1fr] [
+                    (tui table --id schedule --columns [pick name span days order])
+                    (tui preview {|row| try { $row.text } catch { "" } })
+                  ])
+              ])
+        ]
     | tui search --bind /
     | tui bind d {|state| if ((seen-page) == 0) { cancel $state } }
     | tui bind f {|state|
@@ -1381,7 +1465,7 @@ export def build [] {
     | tui bind enter --when queue {|state| null }
     | tui bind enter --when providers {|state| null }
     | tui bind enter --when arbiter {|state| null }
-    | tui label --status "1 Queue  2 Quota  3 Arbiter · / filter · a settings · tab aim · r refresh · q quit"
+    | tui label --status "1 Queue  2 Quota  3 Arbiter  4 Schedule · / filter · a settings · tab aim · r refresh · q quit"
 }
 
 def main [] {

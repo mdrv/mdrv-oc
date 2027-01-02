@@ -182,7 +182,7 @@ mdrv-oc session list --server         # sessions from the server, not the DB
 
 The console ships inside the binary — `mdrv-oc tui` runs it (Nushell 0.118+
 on `PATH` is the only requirement), so an installed `mdrv-oc` always carries
-its matching console. Three pages, refreshed every second from the daemon's
+its matching console. Four pages, refreshed every second from the daemon's
 own store: **Queue** (pending/recent prompts with `d` cancel, `f` fire now,
 `e` edit in `$EDITOR`, `+`/`-` schedule nudges, a live preview of the
 highlighted prompt), **Quota** (per-provider badges, `quota status

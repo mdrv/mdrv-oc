@@ -34,7 +34,7 @@ headless checks below without a checkout. `$MDRV_OC_NU_BIN` overrides which
 `--force`, since the copy may hold hand edits.
 
 ```
-1 / 2 / 3          pages: Queue, Quota, Arbiter
+1 / 2 / 3 / 4       pages: Queue, Quota, Arbiter, Schedule
 [ / ]              previous / next page
 arrows / hjkl      move            tab        aim the visible page's table
 d                  cancel          e          edit in $EDITOR
@@ -44,6 +44,7 @@ p                  hold down until a probe passes (Arbiter)
 c                  clear a down mark (Arbiter)
 o                  probe now (Arbiter)
 s                  switch a tracked session (Arbiter)
+a                  the arbiter settings editor (Arbiter)
 /                  filter (search box, Esc leaves)
 r                  refresh now     Enter      return the selected row
 q / ctrl+c         quit
@@ -113,6 +114,30 @@ degrades to an `(arbiter status failed)` row instead of an error.
   flags of the wrapper itself. Hooks silence the CLI's stdout (printing
   would draw over the screen) and return the fresh rows, which redraws the
   table in place.
+
+## The settings editor
+
+`a` on the Arbiter page opens an editor over the whole `[arbiter]` surface:
+general knobs, per-provider models, windows, burn and probe rules, and every
+schedule entry with its days, order and thresholds. Each item is labelled in
+plain words with its current value; numbers, choices and provider lists are
+edited in dialogs (`Esc` leaves a dialog, picking "(back)" steps out a
+level). Changes are held in a draft copy of the config; `apply` first runs
+`config apply --dry-run` (parse + validate) and asks for confirmation, then
+lands the file — a bad draft is refused and the live config is never half
+written, and the previous file is kept as `config.toml.bak`. `edit the whole
+file in $EDITOR` is the escape hatch for anything the dialogs do not cover.
+
+## The Schedule page
+
+A read-only, human-readable view of `[[arbiter.schedule]]` — read straight
+from the config file, no daemon call for the entries themselves. Each row is
+one entry: when it is in force (days, span) and the provider order it
+enforces, and the preview spells it out in words ("1st choice
+zai-coding-plan", "its daily window at most 80.0% used"). The row whose entry
+the arbiter is using right now carries a `●` in the pick column; that mark
+comes from `arbiter status --offline`.
+
 - **Editing** reuses the same CLI: `e` writes the row's `text` to a temp
   file, runs `$env.VISUAL`/`$env.EDITOR` on it (`run-external`), and saves
   with `edit --file`; `+`/`-` recompute the absolute due time from the row's

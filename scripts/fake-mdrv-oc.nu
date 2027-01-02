@@ -12,6 +12,10 @@ def main [...rest] {
     }
     if ($argv | str contains "session prompt list") {
         print '{"pending": [], "recent": []}'
+    } else if ($argv | str contains "config path") {
+        # FAKE_CONFIG names a small config fixture the check writes, so the
+        # schedule page has an [[arbiter.schedule]] entry to render.
+        print ($env.FAKE_CONFIG? | default "")
     } else if ($argv | str contains "quota list") {
         print '[]'
     } else if ($argv | str contains "quota status") {
