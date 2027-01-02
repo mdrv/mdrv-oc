@@ -510,9 +510,14 @@ It is inert unless `[arbiter] enabled = true`.
    shipped in npi's daemon (`NPI_PROVIDER=arbiter`), the first real Pi consumer.
 4. ✅ Burn priority (v0.7.0): use a window down before it resets
    (`[arbiter.providers.<id>.burn]`), above the order, below the breaker.
-5. Deferred: Chinese public-holiday table for OpenKodo off-peak, RouterPlus
+5. ✅ Recovery probes (v0.7.1): a provider held down is let back in when a
+   real minimal request succeeds (`probe_interval_secs`,
+   `arbiter fail --probe`, `arbiter probe`); the one-line quota badge can
+   show more than the primary window (`display`, `show_windows`,
+   `quota check --all`).
+6. Deferred: Chinese public-holiday table for OpenKodo off-peak, RouterPlus
    balance command plugin, history/audit views.
-6. Next (v0.8.0): a Nushell TUI for the configuration — the arbiter above all.
+7. Next (v0.8.0): a Nushell TUI for the configuration — the arbiter above all.
 
 ## Testing
 
