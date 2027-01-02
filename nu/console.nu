@@ -1482,7 +1482,7 @@ export def schedule-rows [] {
 # tree is built, before the refresh hook's first run — a list with no rows
 # has nothing to focus and the search box would take the keyboard.
 export def build [] {
-    $in | tui tab "Queue [1]" [
+    $in | tui tab "[1] Queue" [
             (tui split --vertical --sizes [1fr 2] [
                 (tui split --sizes [65 1fr] [
                     # The table, not the search box, starts focused: keys are
@@ -1496,13 +1496,13 @@ export def build [] {
                   ])
               ])
         ]
-    | tui tab "Quota [2]" [
+    | tui tab "[2] Quota" [
             (tui split --sizes [38 1fr] [
                 (tui table --id providers --columns [provider label kind interval warn stop])
                 (tui preview {|row| try { quota-detail $row.provider } catch { "" } })
               ])
         ]
-    | tui tab "Arbiter [3]" [
+    | tui tab "[3] Arbiter" [
             (tui split --vertical --sizes [3 1fr] [
                 (tui split --vertical [
                     (tui label --from arbiter {|row| try { $row.policy } catch { "" } })
@@ -1515,7 +1515,7 @@ export def build [] {
                   ])
               ])
         ]
-    | tui tab "Schedule [4]" [
+    | tui tab "[4] Schedule" [
             (tui split --vertical --sizes [1 1fr] [
                 (tui label --data "● marks the entry the arbiter is using right now")
                 (tui split --sizes [55 1fr] [
