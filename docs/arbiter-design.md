@@ -520,7 +520,7 @@ It is inert unless `[arbiter] enabled = true`.
    `quota check --all`).
 6. Deferred: Chinese public-holiday table for OpenKodo off-peak, RouterPlus
    balance command plugin, history/audit views.
-7. Next (v0.8.0): a Nushell TUI for the configuration — the arbiter above all.
+7. ✅ Nushell TUI (v0.8.0): a Nushell console for the configuration — the arbiter above all.
 
 ## Testing
 
