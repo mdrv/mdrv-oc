@@ -397,7 +397,13 @@ fn run_command(argv: &[String], timeout: Duration) -> std::result::Result<String
             .map(str::trim)
             .find(|l| !l.is_empty())
             .unwrap_or("no output on stderr");
-        return Err(format!("{program} {}: {reason}", status));
+        // `ExitStatus`'s Display names the platform ("exit status" on unix,
+        // "exit code" on windows) — say "exit code" everywhere so the
+        // message (and its tests) do not move between CI jobs.
+        return Err(format!(
+            "{program} exit code: {}: {reason}",
+            status.code().unwrap_or(-1)
+        ));
     }
     String::from_utf8(stdout).map_err(|_| format!("{program} printed non-UTF-8 output"))
 }
@@ -723,7 +729,7 @@ mod tests {
             command: vec!["sh".into(), "-c".into(), "echo nope >&2; exit 4".into()],
             ..plugin.clone()
         };
-        assert_eq!(run_plugin(&loud).unwrap_err(), "sh exit status: 4: nope");
+        assert_eq!(run_plugin(&loud).unwrap_err(), "sh exit code: 4: nope");
         let slow = CommandSource {
             command: vec!["sh".into(), "-c".into(), "sleep 5".into()],
             ..plugin.clone()
