@@ -136,25 +136,26 @@ pub fn script_for_running(source: &Source) -> Result<PathBuf> {
 /// Run `script` with the user's nushell and return its exit code. Stdio is
 /// inherited — this is a terminal app. `bin` is exported as `$env.MDRV_OC_BIN`
 /// so console actions call this exact binary.
-pub fn run(script: &Path, bin: &Path) -> Result<i32> {
+pub fn run(script: &Path, bin: &Path, debug: bool) -> Result<i32> {
     let nu = std::env::var_os("MDRV_OC_NU_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("nu"));
-    let status = Command::new(&nu)
-        .arg(script)
-        .env("MDRV_OC_BIN", bin)
-        .status()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Error::External {
-                    cmd: format!("{} <script>", nu.display()),
-                    detail: "nushell was not found — install nu 0.118+ or set $MDRV_OC_NU_BIN"
-                        .into(),
-                }
-            } else {
-                Error::Io(e)
+    let mut cmd = Command::new(&nu);
+    cmd.arg(script);
+    if debug {
+        // `nu script.nu --debug` reaches the script's `main [--debug]`.
+        cmd.arg("--debug");
+    }
+    let status = cmd.env("MDRV_OC_BIN", bin).status().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error::External {
+                cmd: format!("{} <script>", nu.display()),
+                detail: "nushell was not found — install nu 0.118+ or set $MDRV_OC_NU_BIN".into(),
             }
-        })?;
+        } else {
+            Error::Io(e)
+        }
+    })?;
     Ok(status.code().unwrap_or(130))
 }
 
@@ -167,7 +168,7 @@ mod tests {
     fn the_embedded_script_is_the_console() {
         assert_eq!(CONSOLE_SCRIPT.lines().next(), Some("#!/usr/bin/env nu"));
         assert!(CONSOLE_SCRIPT.contains("export def rows"));
-        assert!(CONSOLE_SCRIPT.contains("def main []"));
+        assert!(CONSOLE_SCRIPT.contains("def main [--debug]"));
     }
 
     #[test]
@@ -262,7 +263,7 @@ mod tests {
 
         // SAFETY: single-threaded test touching a fresh variable name.
         unsafe { std::env::set_var("MDRV_OC_NU_BIN", &fake_nu) };
-        let code = run(&script, Path::new("/usr/bin/mdrv-oc")).unwrap();
+        let code = run(&script, Path::new("/usr/bin/mdrv-oc"), false).unwrap();
         // SAFETY: see above.
         unsafe { std::env::remove_var("MDRV_OC_NU_BIN") };
         assert_eq!(code, 7);
@@ -279,7 +280,7 @@ mod tests {
 
         // SAFETY: single-threaded test touching a fresh variable name.
         unsafe { std::env::set_var("MDRV_OC_NU_BIN", root.join("no-such-nu")) };
-        let err = run(Path::new("/dev/null"), Path::new("mdrv-oc")).unwrap_err();
+        let err = run(Path::new("/dev/null"), Path::new("mdrv-oc"), false).unwrap_err();
         // SAFETY: see above.
         unsafe { std::env::remove_var("MDRV_OC_NU_BIN") };
 

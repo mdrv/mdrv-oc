@@ -20,7 +20,12 @@ or copy into your own config.
 
 ```nu
 mdrv-oc tui                     # open the console (script embedded in the binary)
+mdrv-oc tui --debug             # …and print the exit record (action, focus, values) after quitting
 mdrv-oc tui extract             # write the script out to customize it
+
+Quitting is quiet — the console swallows the TUI's exit record unless
+`--debug` asks for it (the record shows action, focus, selected row and
+widget values; handy when customizing the script).
 mdrv-oc tui extract ~/mine.nu   # …or somewhere else (--force overwrites)
 nu nu/console.nu | get selected?.id   # from a checkout: take the picked id
 ```

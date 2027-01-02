@@ -135,6 +135,9 @@ pub enum Command {
     /// $MDRV_OC_CONSOLE) replaces the embedded one; `tui extract` writes one
     /// out. The console's actions call this exact binary via $MDRV_OC_BIN.
     Tui {
+        /// Print the console's exit record (action, focus, values) after quitting
+        #[arg(long)]
+        debug: bool,
         #[command(subcommand)]
         cmd: Option<TuiCommand>,
     },
@@ -1175,8 +1178,8 @@ pub fn run(cli: Cli) -> Result<()> {
             Some(DaemonCommand::Status) => cmd_daemon_status(output)?,
             None => cmd_daemon(once)?,
         },
-        Command::Tui { cmd } => match cmd {
-            None => exit_with(cmd_tui(None)?),
+        Command::Tui { cmd, debug } => match cmd {
+            None => exit_with(cmd_tui(None, debug)?),
             Some(TuiCommand::Extract { path, force }) => cmd_tui_extract(path, force)?,
         },
     }

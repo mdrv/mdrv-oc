@@ -1647,7 +1647,8 @@ interval_secs = 300
         write(&draft, "[quota]\nwarn_pct = 91\n");
         let err = apply_document(&live, &draft, Some(&live), false).unwrap_err();
         assert!(
-            err.to_string().contains("must not be given as its own base"),
+            err.to_string()
+                .contains("must not be given as its own base"),
             "unexpected: {err}"
         );
         assert_eq!(read(&live), "[quota]\nwarn_pct = 90\n");

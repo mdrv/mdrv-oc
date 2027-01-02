@@ -11,11 +11,11 @@ use mdrv_oc::tui;
 
 /// Run the console. `None` means "resolve normally" (customized copy or the
 /// embedded script); the child's exit code becomes this process's exit code.
-pub(crate) fn cmd_tui(script: Option<PathBuf>) -> Result<i32> {
+pub(crate) fn cmd_tui(script: Option<PathBuf>, debug: bool) -> Result<i32> {
     let source = tui::resolve(script.as_deref())?;
     let path = tui::script_for_running(&source)?;
     let bin = std::env::current_exe().context("could not locate the running mdrv-oc binary")?;
-    Ok(tui::run(&path, &bin)?)
+    Ok(tui::run(&path, &bin, debug)?)
 }
 
 /// Write the embedded script out for customizing.

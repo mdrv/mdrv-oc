@@ -1482,7 +1482,7 @@ export def schedule-rows [] {
 # tree is built, before the refresh hook's first run — a list with no rows
 # has nothing to focus and the search box would take the keyboard.
 export def build [] {
-    $in | tui tab "Queue" [
+    $in | tui tab "Queue [1]" [
             (tui split --vertical --sizes [1fr 2] [
                 (tui split --sizes [65 1fr] [
                     # The table, not the search box, starts focused: keys are
@@ -1496,13 +1496,13 @@ export def build [] {
                   ])
               ])
         ]
-    | tui tab "Quota" [
+    | tui tab "Quota [2]" [
             (tui split --sizes [38 1fr] [
                 (tui table --id providers --columns [provider label kind interval warn stop])
                 (tui preview {|row| try { quota-detail $row.provider } catch { "" } })
               ])
         ]
-    | tui tab "Arbiter" [
+    | tui tab "Arbiter [3]" [
             (tui split --vertical --sizes [3 1fr] [
                 (tui split --vertical [
                     (tui label --from arbiter {|row| try { $row.policy } catch { "" } })
@@ -1515,7 +1515,7 @@ export def build [] {
                   ])
               ])
         ]
-    | tui tab "Schedule" [
+    | tui tab "Schedule [4]" [
             (tui split --vertical --sizes [1 1fr] [
                 (tui label --data "● marks the entry the arbiter is using right now")
                 (tui split --sizes [55 1fr] [
@@ -1548,11 +1548,14 @@ export def build [] {
     | tui bind enter --when queue {|state| null }
     | tui bind enter --when providers {|state| null }
     | tui bind enter --when arbiter {|state| null }
-    | tui label --status "1 Queue  2 Quota  3 Arbiter  4 Schedule · / filter · a settings · tab aim · r refresh · q quit"
+    | tui label --status "/ filter · a settings (Arbiter) · tab aim · r refresh · q quit"
 }
 
-def main [] {
+def main [--debug] {
     # The rows go in before the tree is built — focus is resolved at
     # construction time (see build); the hook only refreshes from then on.
-    rows | build | tui run --refresh 1sec {|state| aim-focus $state }
+    # The exit record (action, focus, values…) is debugging output: hidden
+    # unless --debug asks for it, so quitting stays quiet.
+    let res = (rows | build | tui run --refresh 1sec {|state| aim-focus $state })
+    if $debug { $res } else { null }
 }
