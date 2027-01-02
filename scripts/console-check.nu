@@ -49,16 +49,26 @@ for want in ["warn" "stop"] {
     }
 }
 
-# A fake mdrv-oc behind a sh shim — the console launches $MDRV_OC_BIN as a
-# plain executable, so the nu script alone cannot be the target. FAKE_CONFIG
-# is the config fixture the schedule page reads through `config path`.
-let tmp = (mktemp -d)
-let shim = ($tmp | path join "mdrv-oc")
+# A fake mdrv-oc behind an executable shim — the console launches
+# $MDRV_OC_BIN as a plain executable, so the nu script alone cannot be the
+# target. FAKE_CONFIG is the config fixture the schedule page reads through
+# `config path`. The shim is a sh script off Windows and a .cmd on it
+# (run-external routes .cmd through cmd.exe there).
+let tmp = ($nu.cache-dir | path join $"mdrv-oc-check-(random uuid)")
+mkdir $tmp
 let fake = ($env.PWD | path join "scripts" "fake-mdrv-oc.nu")
 let cfg = ($tmp | path join "config.toml")
 "[arbiter]\nenabled = false\n\n[[arbiter.schedule]]\nname = \"day\"\nfrom = \"00:00\"\nto = \"24:00\"\norder = [\"zai-coding-plan\"]\n" | save -f $cfg
-$"#!/bin/sh\nexec nu --no-config-file \"($fake)\" -- \"$@\"\n" | save -f $shim
-chmod +x $shim
+let shim = (if ($nu.os-info.name == "windows") {
+    let shim = ($tmp | path join "mdrv-oc.cmd")
+    $"@echo off\r\nnu --no-config-file \"($fake)\" -- %*\r\n" | save -f $shim
+    $shim
+} else {
+    let shim = ($tmp | path join "mdrv-oc")
+    $"#!/bin/sh\nexec nu --no-config-file \"($fake)\" -- \"$@\"\n" | save -f $shim
+    chmod +x $shim
+    $shim
+})
 
 def expect [got: any, want: string, what: string] {
     if $got != $want {

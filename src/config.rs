@@ -1272,9 +1272,13 @@ fn private_mode() -> std::fs::Permissions {
     std::fs::Permissions::from_mode(0o600)
 }
 
-#[cfg(not(unix))]
+// Windows has no mode bits — an ACL decides who reads a new file. Going
+// through `from_mode` keeps the owner-write bit set, so the file stays
+// writable and (unlike a readonly mark) replaceable later.
+#[cfg(windows)]
 fn private_mode() -> std::fs::Permissions {
-    std::fs::Permissions::default()
+    use std::os::windows::fs::PermissionsExt;
+    std::fs::Permissions::from_mode(0o600)
 }
 
 fn write_text(path: &Path, text: &str) -> Result<()> {
