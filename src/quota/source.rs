@@ -434,6 +434,12 @@ pub fn refresh_stale(
         .cloned()
         .collect();
     refresh(&due, cfg, use_server)?;
+    stored(sources)
+}
+
+/// Every source's stored reading, as the last refresh left it — no request.
+/// A source never read comes back as an empty `Unknown` snapshot.
+pub fn stored(sources: &[Source]) -> Result<Vec<QuotaSnapshot>> {
     let store = Store::load()?;
     Ok(sources
         .iter()
@@ -443,6 +449,27 @@ pub fn refresh_stale(
                 .get(s.id())
                 .cloned()
                 .unwrap_or_else(|| QuotaSnapshot::empty(s.id(), s.label()))
+        })
+        .collect())
+}
+
+/// `stored`, with staleness and level judged against the clock now rather
+/// than the moment of the last refresh — for a screen read while the daemon
+/// may be down or behind. Still no request.
+pub fn stored_now(sources: &[Source], cfg: &Config) -> Result<Vec<QuotaSnapshot>> {
+    let now = now_ms();
+    Ok(stored(sources)?
+        .into_iter()
+        .map(|mut snap| {
+            let base = sources
+                .iter()
+                .find(|s| s.id() == snap.provider)
+                .and_then(|s| s.interval_secs());
+            let interval = cfg.quota.interval_secs_or(&snap.provider, base);
+            if snap.error.is_none() {
+                snap.classify(&cfg.quota.thresholds(&snap.provider), interval, now);
+            }
+            snap
         })
         .collect())
 }

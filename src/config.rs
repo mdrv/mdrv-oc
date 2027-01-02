@@ -1255,17 +1255,88 @@ fn load_document(path: &Path) -> Result<DocumentMut> {
 }
 
 fn write_document(path: &Path, doc: &DocumentMut) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut text = doc.to_string();
     if !text.ends_with('\n') {
         text.push('\n');
     }
+    write_text(path, &text)
+}
+
+/// Write `text` to `path` through a temporary file and a rename, so a
+/// crash mid-write cannot leave half a document. A file that already exists
+/// keeps its permissions.
+fn write_text(path: &Path, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let previous = std::fs::metadata(path).ok().map(|m| m.permissions());
     let tmp = path.with_extension("toml.tmp");
     std::fs::write(&tmp, text)?;
+    if let Some(mode) = previous {
+        std::fs::set_permissions(&tmp, mode)?;
+    }
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Replace the file with the document in `draft`, once that document
+/// parses as a whole — the rule of `set_value`, for an editor that rewrote
+/// everything. `base` is the untouched copy the draft was taken from: when
+/// the live file no longer matches it, the file was changed on the way and
+/// nothing is written. The previous file is kept beside it as
+/// `<file>.bak`. With `dry_run` the draft is only checked. Returns the
+/// backup's path when one was written.
+pub fn apply_document(
+    path: &Path,
+    draft: &Path,
+    base: Option<&Path>,
+    dry_run: bool,
+) -> Result<Option<PathBuf>> {
+    let mut text = match std::fs::read_to_string(draft) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::InvalidInput {
+                msg: format!("the draft {} does not exist", draft.display()),
+            });
+        }
+        Err(e) => return Err(Error::Io(e)),
+    };
+    Config::parse(&text, draft)?;
+    if let Some(base) = base
+        && read_or_empty(path)? != read_or_empty(base)?
+    {
+        return Err(Error::InvalidInput {
+            msg: format!(
+                "{} changed since the draft was taken from {} — take a fresh draft and make the change again",
+                path.display(),
+                base.display()
+            ),
+        });
+    }
+    if dry_run {
+        return Ok(None);
+    }
+    let backup = if path.exists() {
+        let backup = PathBuf::from(format!("{}.bak", path.display()));
+        std::fs::copy(path, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    write_text(path, &text)?;
+    Ok(backup)
+}
+
+/// A file's text; a missing file reads as empty.
+fn read_or_empty(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(Error::Io(e)),
+    }
 }
 
 /// Parse `VALUE` with TOML value syntax by handing it to the real parser.
@@ -1425,6 +1496,141 @@ interval_secs = 300
             err.to_string().contains("command must name a program"),
             "{err}"
         );
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn apply_replaces_the_file_once_the_draft_parses_and_keeps_a_backup() {
+        let dir = tmp("apply");
+        let (live, base, draft) = (
+            dir.join("config.toml"),
+            dir.join("base.toml"),
+            dir.join("draft.toml"),
+        );
+        let old = "[quota]\nwarn_pct = 90 # hand-written\n";
+        write(&base, old);
+        write(&live, old);
+        write(&draft, "[quota]\nwarn_pct = 91\n");
+        let backup = apply_document(&live, &draft, Some(&base), false).unwrap();
+        assert_eq!(backup, Some(dir.join("config.toml.bak")));
+        assert_eq!(read(&live), "[quota]\nwarn_pct = 91\n");
+        assert_eq!(read(&dir.join("config.toml.bak")), old);
+        assert!(!dir.join("config.toml.tmp").exists());
+    }
+
+    #[test]
+    fn apply_refuses_a_draft_that_does_not_parse_and_leaves_the_file_alone() {
+        let dir = tmp("apply-invalid");
+        let (live, base, draft) = (
+            dir.join("config.toml"),
+            dir.join("base.toml"),
+            dir.join("draft.toml"),
+        );
+        let old = "[quota]\nwarn_pct = 90\n";
+        write(&base, old);
+        write(&live, old);
+        write(&draft, "[quota]\nwarn_pct = 99\nstop_pct = 90\n");
+        for dry_run in [false, true] {
+            let err = apply_document(&live, &draft, Some(&base), dry_run).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("stop_pct must be greater than warn_pct"),
+                "{err}"
+            );
+        }
+        assert_eq!(read(&live), old);
+        assert!(!dir.join("config.toml.bak").exists());
+    }
+
+    #[test]
+    fn apply_refuses_when_the_file_changed_under_the_draft() {
+        let dir = tmp("apply-stale");
+        let (live, base, draft) = (
+            dir.join("config.toml"),
+            dir.join("base.toml"),
+            dir.join("draft.toml"),
+        );
+        let old = "[quota]\nwarn_pct = 90\n";
+        let moved_on = "[quota]\nwarn_pct = 90\ninterval_secs = 120\n";
+        write(&base, old);
+        write(&live, moved_on);
+        write(&draft, "[quota]\nwarn_pct = 91\n");
+        let err = apply_document(&live, &draft, Some(&base), false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("changed since the draft was taken"),
+            "{err}"
+        );
+        assert_eq!(read(&live), moved_on);
+        assert!(!dir.join("config.toml.bak").exists());
+    }
+
+    #[test]
+    fn apply_without_a_base_writes_anyway_and_a_dry_run_writes_nothing() {
+        let dir = tmp("apply-dry");
+        let (live, base, draft) = (
+            dir.join("config.toml"),
+            dir.join("base.toml"),
+            dir.join("draft.toml"),
+        );
+        let new = "[quota]\nwarn_pct = 91";
+        write(&base, "[arbiter]\nenabled = false\n");
+        write(&live, "[arbiter]\nenabled = false\n");
+        write(&draft, new);
+        // A dry run parses, notices nothing else, and leaves everything.
+        assert_eq!(
+            apply_document(&live, &draft, Some(&base), true).unwrap(),
+            None
+        );
+        assert_eq!(read(&live), "[arbiter]\nenabled = false\n");
+        // No base given: the draft wins over whatever is there, and what was
+        // there is kept as the backup.
+        let backup = apply_document(&live, &draft, None, false).unwrap();
+        assert_eq!(read(&live), "[quota]\nwarn_pct = 91\n");
+        assert_eq!(read(&backup.unwrap()), "[arbiter]\nenabled = false\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_creates_a_missing_file_and_a_replacement_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("apply-new");
+        let (live, draft) = (dir.join("config.toml"), dir.join("draft.toml"));
+        write(&draft, "[quota]\nwarn_pct = 90\n");
+        // Nothing to back up yet.
+        assert_eq!(apply_document(&live, &draft, None, false).unwrap(), None);
+        assert_eq!(read(&live), "[quota]\nwarn_pct = 90\n");
+        assert!(!dir.join("config.toml.bak").exists());
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write(&draft, "[quota]\nwarn_pct = 91\n");
+        assert!(
+            apply_document(&live, &draft, None, false)
+                .unwrap()
+                .is_some()
+        );
+        let mode = std::fs::metadata(&live).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn apply_needs_a_draft_to_read() {
+        let dir = tmp("apply-missing");
+        let err = apply_document(
+            &dir.join("config.toml"),
+            &dir.join("nowhere.toml"),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        assert!(!dir.join("config.toml").exists());
     }
 
     #[test]

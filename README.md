@@ -383,7 +383,10 @@ stop_minutes = 5
 
 One TOML file (`config path` prints where; `config get/set/unset` edit it in
 place, comments preserved; `config edit` opens it in `$VISUAL`/`$EDITOR`,
-starts a new one from a commented skeleton, and parses it on the way out):
+starts a new one from a commented skeleton, and parses it on the way out;
+`config apply --file DRAFT` replaces it with a whole document once that
+parses, keeping the previous file as `config.toml.bak` — and with `--base`
+it refuses when the file changed since the draft was taken):
 
 ```sh
 mdrv-oc config set quota.warn_pct 90                     # global thresholds …

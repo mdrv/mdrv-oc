@@ -257,6 +257,14 @@ pub fn refresh(cfg: &Config) -> Result<Vec<QuotaSnapshot>> {
     source::refresh_stale(&sources, cfg, true)
 }
 
+/// `refresh` without the requests: what the daemon's last pass left in the
+/// store, staleness judged against now. For screens, which must never wait
+/// on a provider.
+pub fn refresh_offline(cfg: &Config) -> Result<Vec<QuotaSnapshot>> {
+    let sources = source::load(cfg, &crate::config::config_path()?)?;
+    source::stored_now(&sources, cfg)
+}
+
 /// Probe held providers: one minimal request per interval, to the first
 /// due provider in id order. A success clears the mark — the provider is
 /// back — a failure records the outcome and leaves the mark alone. The

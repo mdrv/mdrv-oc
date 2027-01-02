@@ -41,7 +41,7 @@ use super::Output;
 /// `provider/model` on one line (the decision as JSON).
 pub(crate) fn cmd_arbiter_pick(at: Option<&str>, out: Output) -> Result<i32> {
     let cfg = Config::load()?;
-    let look = look(&cfg, at)?;
+    let look = look(&cfg, at, false)?;
     let decision = evaluate_with(
         &cfg.arbiter,
         &look.clock,
@@ -67,7 +67,7 @@ pub(crate) fn cmd_arbiter_pick(at: Option<&str>, out: Output) -> Result<i32> {
 /// candidate's verdict and reasons.
 pub(crate) fn cmd_arbiter_explain(at: Option<&str>, out: Output) -> Result<i32> {
     let cfg = Config::load()?;
-    let look = look(&cfg, at)?;
+    let look = look(&cfg, at, false)?;
     let decision = evaluate_with(
         &cfg.arbiter,
         &look.clock,
@@ -95,8 +95,12 @@ struct Look {
 /// Refreshes what is due first; at another time than now, the marks are empty —
 /// a dry run of the policy alone. A burn rule is policy, not a mark: its entry
 /// condition is read at `at` against the readings as they are now.
-fn look(cfg: &Config, at: Option<&str>) -> Result<Look> {
-    let snapshots = enforce::refresh(cfg)?;
+fn look(cfg: &Config, at: Option<&str>, offline: bool) -> Result<Look> {
+    let snapshots = if offline {
+        enforce::refresh_offline(cfg)?
+    } else {
+        enforce::refresh(cfg)?
+    };
     if let Some(text) = at {
         let at_ms = schedule::parse_due(Some(text), None, &jiff::ZonedDateTime::now())?;
         let mut clock = Clock::at(&cfg.arbiter, at_ms)?;
@@ -313,10 +317,10 @@ fn short_time(iso: &str) -> String {
 /// `arbiter status` — the pick right now, the defaults patched for new
 /// sessions, the sessions the arbiter has moved or is leaving alone, the
 /// providers held out, and its latest log lines.
-pub(crate) fn cmd_arbiter_status(out: Output) -> Result<()> {
+pub(crate) fn cmd_arbiter_status(offline: bool, out: Output) -> Result<()> {
     let cfg = Config::load()?;
     let state = State::load()?;
-    let look = look(&cfg, None)?;
+    let look = look(&cfg, None, offline)?;
     let decision = evaluate_with(
         &cfg.arbiter,
         &look.clock,

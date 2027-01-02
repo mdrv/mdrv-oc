@@ -444,11 +444,14 @@ unit whenever the spec can expose them:
   today or tomorrow if already past, `YYYY-MM-DD HH:MM`, RFC 3339). The
   readings are the current ones and the marks are ignored, so what changes is
   the schedule, its thresholds, and whether a burn rule is within its hours.
-- `mdrv-oc arbiter status` — enabled or not, the entry in force, the pick,
-  each provider's health, the patched defaults, held-out providers, providers
-  burning, providers marked down, the last probe per held provider and the
-  probe interval, tracked sessions (manual cooldowns included) and the
-  recent log.
+- `mdrv-oc arbiter status [--offline]` — enabled or not, the entry in force,
+  the pick, each provider's health, the patched defaults, held-out providers,
+  providers burning, providers marked down, the last probe per held provider
+  and the probe interval, tracked sessions (manual cooldowns included) and
+  the recent log. Without `--offline` a provider whose reading is older than
+  its interval is fetched first, so the command can wait on a slow provider;
+  with it, only what the daemon last stored is read (staleness judged
+  against now) and nothing waits — the form a screen refreshes with.
 - `mdrv-oc arbiter fail PROVIDER [--minutes N] [--reason TEXT] [--probe] [--clear]`
   — take a provider out the moment its calls fail (see "Upstream failures");
   sessions on it are moved off and the pick skips it until the mark expires.

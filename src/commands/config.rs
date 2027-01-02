@@ -1,10 +1,12 @@
 // ---------------------------------------------------------------------------
 // commands/config.rs — `mdrv-oc config`: the path of mdrv-oc's own TOML file
-// and dotted-key get/set/unset on it. Edits go through `config::set_value`,
-// which preserves comments and layout and re-validates the whole document
+// and dotted-key get/set/unset on it, plus `apply`, which takes a whole
+// document. Edits go through `config::set_value` / `config::apply_document`,
+// which preserve comments and layout and re-validate the whole document
 // before writing, so a typo can never corrupt the file.
 // ---------------------------------------------------------------------------
 
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -26,6 +28,43 @@ const NEW_FILE: &str = concat!(
     "# `mdrv-oc config set KEY VALUE` edits this file without touching comments.\n",
     "# Docs: https://github.com/mdrv/mdrv-oc#quota-configuration\n",
 );
+
+/// `config apply --file DRAFT` — replace the file with a whole document,
+/// once it parses as a whole. `--base` names the untouched copy the draft
+/// was taken from: when the live file has changed since, nothing is
+/// written. `--dry-run` only checks. The previous file is kept as
+/// `config.toml.bak`.
+pub(crate) fn cmd_config_apply(
+    draft: &Path,
+    base: Option<&Path>,
+    dry_run: bool,
+    out: Output,
+) -> Result<()> {
+    let path = config::config_path()?;
+    let backup = config::apply_document(&path, draft, base, dry_run)
+        .with_context(|| format!("applying {}", draft.display()))?;
+    out.emit(
+        &json!({
+            "path": &path,
+            "draft": draft,
+            "applied": !dry_run,
+            "backup": &backup,
+        }),
+        || match (&backup, dry_run) {
+            (Some(backup), false) => println!(
+                "{}: applied (the previous file is kept as {})",
+                path.display(),
+                backup.display()
+            ),
+            (None, false) => println!("{}: applied", path.display()),
+            (_, true) => println!(
+                "{}: the draft parses (dry run — nothing written)",
+                path.display()
+            ),
+        },
+    );
+    Ok(())
+}
 
 /// `config path` — where the config lives (the file may not exist yet).
 pub(crate) fn cmd_config_path() -> Result<()> {

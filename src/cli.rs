@@ -20,13 +20,13 @@ use mdrv_oc as oc;
 use crate::commands::{
     EditArgs, Output, PromptArgs, cmd_arbiter_explain, cmd_arbiter_fail, cmd_arbiter_pick,
     cmd_arbiter_plugin, cmd_arbiter_probe, cmd_arbiter_reset, cmd_arbiter_status,
-    cmd_arbiter_switch, cmd_config_edit, cmd_config_get, cmd_config_path, cmd_config_set,
-    cmd_config_unset, cmd_daemon, cmd_daemon_status, cmd_project_list, cmd_project_show,
-    cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list, cmd_quota_check, cmd_quota_doctor,
-    cmd_quota_history, cmd_quota_list, cmd_quota_spec_new, cmd_quota_status, cmd_quota_test,
-    cmd_quota_watch, cmd_session_export, cmd_session_import, cmd_session_inspect, cmd_session_list,
-    cmd_session_list_server, cmd_session_move, cmd_session_prompt, cmd_session_show,
-    cmd_session_sync, cmd_tui, cmd_tui_extract, first_line, open_db,
+    cmd_arbiter_switch, cmd_config_apply, cmd_config_edit, cmd_config_get, cmd_config_path,
+    cmd_config_set, cmd_config_unset, cmd_daemon, cmd_daemon_status, cmd_project_list,
+    cmd_project_show, cmd_prompt_cancel, cmd_prompt_edit, cmd_prompt_list, cmd_quota_check,
+    cmd_quota_doctor, cmd_quota_history, cmd_quota_list, cmd_quota_spec_new, cmd_quota_status,
+    cmd_quota_test, cmd_quota_watch, cmd_session_export, cmd_session_import, cmd_session_inspect,
+    cmd_session_list, cmd_session_list_server, cmd_session_move, cmd_session_prompt,
+    cmd_session_show, cmd_session_sync, cmd_tui, cmd_tui_extract, first_line, open_db,
 };
 
 // ---------------------------------------------------------------------------
@@ -497,7 +497,11 @@ pub enum ArbiterCommand {
 
     /// What the daemon is doing: the pick, the defaults patched for new
     /// sessions, sessions moved or left alone, providers held out.
-    Status,
+    Status {
+        /// Read only what the daemon last stored; never waits on a provider.
+        #[arg(long)]
+        offline: bool,
+    },
 
     /// Forget what the arbiter remembers.
     Reset {
@@ -814,6 +818,23 @@ pub enum ConfigCommand {
 
     /// Open the file in $VISUAL/$EDITOR and parse it on the way out.
     Edit,
+
+    /// Replace the file with a whole document (a draft) once it parses as a
+    /// whole. The previous file is kept beside it as `config.toml.bak`.
+    Apply {
+        /// The draft: a complete config document.
+        #[arg(long)]
+        file: PathBuf,
+
+        /// The untouched copy the draft was taken from. When the live file
+        /// no longer matches it, nothing is written.
+        #[arg(long)]
+        base: Option<PathBuf>,
+
+        /// Check the draft and report; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,7 +1023,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 let code = cmd_arbiter_explain(at.as_deref(), output)?;
                 exit_with(code);
             }
-            ArbiterCommand::Status => cmd_arbiter_status(output)?,
+            ArbiterCommand::Status { offline } => cmd_arbiter_status(offline, output)?,
             ArbiterCommand::Reset {
                 session,
                 restore_config,
@@ -1137,6 +1158,11 @@ pub fn run(cli: Cli) -> Result<()> {
             ConfigCommand::Set { key, value } => cmd_config_set(&key, &value)?,
             ConfigCommand::Unset { key } => cmd_config_unset(&key)?,
             ConfigCommand::Edit => cmd_config_edit(output)?,
+            ConfigCommand::Apply {
+                file,
+                base,
+                dry_run,
+            } => cmd_config_apply(&file, base.as_deref(), dry_run, output)?,
         },
         Command::Complete { what } => cmd_complete(cli.db.as_deref(), &what)?,
         Command::Daemon { once, cmd } => match cmd {
