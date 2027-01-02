@@ -2,7 +2,7 @@
 // tui.rs — the embedded Nushell console behind `mdrv-oc tui`.
 //
 // The console is a plain Nushell script (nu/console.nu; it needs Nushell
-// 0.117+ for the `tui` command family) compiled into the binary with
+// 0.118+ for the `tui` command family) compiled into the binary with
 // include_str!, so an installed binary always carries its matching console.
 // `run` hands the script to the user's nushell; `extract` writes it out for
 // customizing. A customized copy at <config>/mdrv-oc/console.nu (or the path
@@ -148,7 +148,7 @@ pub fn run(script: &Path, bin: &Path) -> Result<i32> {
             if e.kind() == std::io::ErrorKind::NotFound {
                 Error::External {
                     cmd: format!("{} <script>", nu.display()),
-                    detail: "nushell was not found — install nu 0.117+ or set $MDRV_OC_NU_BIN"
+                    detail: "nushell was not found — install nu 0.118+ or set $MDRV_OC_NU_BIN"
                         .into(),
                 }
             } else {

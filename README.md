@@ -180,15 +180,20 @@ mdrv-oc session prompt cancel sch_21d # id or unique prefix
 mdrv-oc session list --server         # sessions from the server, not the DB
 ```
 
-The console ships inside the binary — `mdrv-oc tui` runs it (Nushell 0.117+
+The console ships inside the binary — `mdrv-oc tui` runs it (Nushell 0.118+
 on `PATH` is the only requirement), so an installed `mdrv-oc` always carries
-its matching console: the pending/recent table with `d` cancel, `f` fire now,
-`e` edit in `$EDITOR`, `+`/`-` schedule nudges, `/` filter, a live preview of
-the highlighted prompt, and a quota footer (`quota status --offline --format
-line`, refreshed on the daemon's side). `mdrv-oc tui extract` writes the
-script out for customizing; a copy at `~/.config/mdrv-oc/console.nu` (or
-`$MDRV_OC_CONSOLE`) replaces the embedded one. The console's actions call the
-very binary that opened it. See [docs/nushell-console.md](docs/nushell-console.md).
+its matching console. Three pages, refreshed every second from the daemon's
+own store: **Queue** (pending/recent prompts with `d` cancel, `f` fire now,
+`e` edit in `$EDITOR`, `+`/`-` schedule nudges, a live preview of the
+highlighted prompt), **Quota** (per-provider badges, `quota status
+--offline` detail in the preview) and **Arbiter** (the pick and every
+provider's standing, with `f` hold down N min, `p` hold until a probe
+passes, `c` clear, `o` probe now — one real request behind a confirm — and
+`s` switch a tracked session). `/` filters, `tab` aims the visible page's
+table, `mdrv-oc tui extract` writes the script out for customizing; a copy
+at `~/.config/mdrv-oc/console.nu` (or `$MDRV_OC_CONSOLE`) replaces the
+embedded one. The console's actions call the very binary that opened it.
+See [docs/nushell-console.md](docs/nushell-console.md).
 
 - **Server discovery needs no config:** mdrv-oc reads the running service's
   registration file (`$XDG_STATE_HOME/opencode/service.json` — url + password,

@@ -128,7 +128,7 @@ pub enum Command {
     },
 
     /// Open the prompt-queue console — the Nushell script embedded in this
-    /// binary (needs `nu` 0.117+ on PATH).
+    /// binary (needs `nu` 0.118+ on PATH).
     ///
     /// A customized copy at <config>/mdrv-oc/console.nu (or the path in
     /// $MDRV_OC_CONSOLE) replaces the embedded one; `tui extract` writes one

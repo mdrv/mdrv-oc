@@ -1,13 +1,13 @@
 # Prompt-queue console (Nushell TUI)
 
 `nu/console.nu` is the terminal console for the prompt queue. It is a plain
-Nushell script on top of the `tui` command family (Nushell 0.117+), so the
+Nushell script on top of the `tui` command family (Nushell 0.118+), so the
 binary ships no UI code at all — the console is one file you can read, edit,
 or copy into your own config.
 
 ## Requirements
 
-- Nushell **0.117 or newer** (`tui` builders, `tui run`, `tui debug`).
+- Nushell **0.118 or newer** (`tui` builders, `tui run`, `tui debug`).
 - `mdrv-oc tui` needs nothing else: the script is embedded in the binary and
   is handed to `nu` with `$env.MDRV_OC_BIN` pointing at the opening binary,
   so every action calls exactly the program that started the console.
@@ -34,23 +34,67 @@ headless checks below without a checkout. `$MDRV_OC_NU_BIN` overrides which
 `--force`, since the copy may hold hand edits.
 
 ```
-arrows / hjkl      move            d          cancel
-e                  edit in $EDITOR + / -      nudge due ±15 minutes
-f                  fire now        /          filter (search box, Esc leaves)
+1 / 2 / 3          pages: Queue, Quota, Arbiter
+[ / ]              previous / next page
+arrows / hjkl      move            tab        aim the visible page's table
+d                  cancel          e          edit in $EDITOR
+f                  fire now (Queue) · hold down N min (Arbiter)
++ / -              nudge due ±15 minutes
+p                  hold down until a probe passes (Arbiter)
+c                  clear a down mark (Arbiter)
+o                  probe now (Arbiter)
+s                  switch a tracked session (Arbiter)
+/                  filter (search box, Esc leaves)
 r                  refresh now     Enter      return the selected row
 q / ctrl+c         quit
 ```
 
-The table refreshes itself every 5 seconds. `f` moves the highlighted prompt
-one second into the future (`session prompt edit --in 1s`), so the daemon
-delivers it on its next tick; it works on delivered and failed prompts too,
-which makes `f` the requeue button. `e` opens the prompt's text in
-`$env.VISUAL` or `$env.EDITOR` and saves it back with
-`session prompt edit --file`; without an editor configured it shows an
-error on the status bar. `+` and `-` shift a pending prompt by 15 minutes
-(they resolve the current due time from the queue, so they can be repeated). A failed action (say, cancelling a prompt
-that was just delivered) shows up as `error: …` on the status bar and the
-console stays open.
+The console refreshes itself every second. Each page's read is one offline
+CLI call against the store the daemon already keeps (`session prompt list`,
+`quota list`, `arbiter status --offline`), so the console does no network
+work of its own. Pages share one data list: the refresh hook returns the
+visible page's rows, so a freshly switched page fills in on the next tick
+(press `tab` to aim its table right away). A failed action (say, cancelling
+a prompt that was just delivered) shows up as `error: …` on the status bar
+and the console stays open.
+
+`f` on the Queue page moves the highlighted prompt one second into the
+future (`session prompt edit --in 1s`), so the daemon delivers it on its
+next tick; it works on delivered and failed prompts too, which makes `f`
+the requeue button. `e` opens the prompt's text in `$env.VISUAL` or
+`$env.EDITOR` and saves it back with `session prompt edit --file`; without
+an editor configured it shows an error on the status bar. `+` and `-`
+shift a pending prompt by 15 minutes (they resolve the current due time
+from the queue, so they can be repeated).
+
+## The Arbiter page
+
+One row per candidate provider — `provider`, `health` (`ok`, `spent`,
+`unknown`…), `standing` (`pick`, `2nd choice`, `burning daily`, `held out`,
+`4th burn choice`…) and `use` (the window shares). The two header lines
+above the table follow the highlighted row: the **policy** line (schedule,
+entry window, why the provider stands where it does) and the **defaults**
+line (what the daemon patched for the `build`/`plan` agents, and when).
+The preview shows the full detail: model, place in the order, every quota
+window with its limits and reset, and any down/probe marks with reasons —
+the same text `mdrv-oc arbiter explain` would give, without leaving the
+console.
+
+Actions on the highlighted provider, each behind a dialog:
+
+```
+f   hold down for N minutes   (asks for N; `arbiter fail --minutes N`)
+p   hold down until a probe passes (`arbiter fail --probe`)
+c   clear the down mark        (`arbiter fail --clear`)
+o   probe now                  (`arbiter probe`; one real request, ~1 token)
+s   switch a session to this provider (`arbiter switch --to … --session …`)
+```
+
+`o` shows a Yes/No confirm first — the probe is a real request against the
+provider — and ends with a notice of the result. `s` lists the sessions the
+daemon tracks and switches the ones you mark. With the arbiter disabled the
+page shows one placeholder row (`standing: off`); an unreachable `mdrv-oc`
+degrades to an `(arbiter status failed)` row instead of an error.
 
 ## How it fits together
 
@@ -76,6 +120,13 @@ console stays open.
   1e6; `date to-timezone local` keeps the console honest across zones) and
   pass `--at`, which is minute-precision.
 - **Filtering** is `tui search --bind /`, scoped to the whole canvas.
+- **Focus** is resolved when the tree is built, before the refresh hook's
+  first run — so `main` pipes the starting rows in, and every page's rows
+  end in a placeholder when empty (a table with no rows cannot take focus
+  and the search box would steal the keyboard). The refresh hook also aims
+  the visible page's table when a hidden page's still holds focus; a bind
+  hook's `$state.page` can lag behind a page the user just switched to, so
+  the `tab` bind aims focus only and lets the next tick bring the rows.
 - **The quota footer** is the bottom row of the layout: a static label whose
   text is `quota-line`, i.e. `mdrv-oc quota status --offline --format line`
   joined onto one line (`GLM 73.0% · resets in 1h57m · Zaleris 0.1% …`). It
@@ -108,9 +159,15 @@ one. The result record also carries `selected`, `values` (per-widget state),
 `screen`, and `widgets` (geometry), which is enough to assert layout changes
 without a pty.
 
-The gate's own check is `scripts/console-check.nu`: it `use`s the script,
-builds the tree and insists the quota pane is in it. It is pure nu, so on
-Windows it runs as `nu scripts/console-check.nu`; `scripts/console-check.sh`
-is the bash door to it (`just test`, CI) and skips with a message where nu is
-not installed. In CI, `.github/actions/nu` puts a prebuilt nu 0.118.0 on
-PATH on all three OSes first, so the check is real everywhere.
+The gate's own check is `scripts/console-check.nu`. It is pure nu: it builds
+the tree and pins every widget id and each page's rendered headers, then
+answers the three reads through `scripts/fake-mdrv-oc.nu` — a fake `mdrv-oc`
+behind a generated sh shim (`nu script.nu` needs `--` before script args,
+because nu eats trailing flags like `--json` itself) — asserting the
+placeholder rows and the `(arbiter status failed)` degradation. The dialogs
+cannot be driven this way: `tui debug` cannot run nested `tui run`, so
+confirm/probe/switch flows are exercised under a pty by hand.
+`scripts/console-check.sh` is the bash door to the check (`just test`, CI)
+and skips with a message where nu is not installed. In CI,
+`.github/actions/nu` puts a prebuilt nu 0.118.0 on PATH on all three OSes
+first, so the check is real everywhere.
