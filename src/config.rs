@@ -1265,20 +1265,18 @@ fn write_document(path: &Path, doc: &DocumentMut) -> Result<()> {
 /// Write `text` to `path` through a temporary file and a rename, so a
 /// crash mid-write cannot leave half a document. A file that already exists
 /// keeps its permissions.
-/// The mode a config file gets when it is created — private either way.
+/// A config carries nothing public — a created file is private to the user.
+/// (Windows decides who reads a new file by an ACL inherited from the parent
+/// directory; there is no mode to set, so this is a no-op there.)
 #[cfg(unix)]
-fn private_mode() -> std::fs::Permissions {
+fn set_private(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::Permissions::from_mode(0o600)
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
-// Windows has no mode bits — an ACL decides who reads a new file. Going
-// through `from_mode` keeps the owner-write bit set, so the file stays
-// writable and (unlike a readonly mark) replaceable later.
 #[cfg(windows)]
-fn private_mode() -> std::fs::Permissions {
-    use std::os::windows::fs::PermissionsExt;
-    std::fs::Permissions::from_mode(0o600)
+fn set_private(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn write_text(path: &Path, text: &str) -> Result<()> {
@@ -1288,7 +1286,10 @@ fn write_text(path: &Path, text: &str) -> Result<()> {
     let previous = std::fs::metadata(path).ok().map(|m| m.permissions());
     let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
     std::fs::write(&tmp, text)?;
-    std::fs::set_permissions(&tmp, previous.unwrap_or_else(private_mode))?;
+    match previous {
+        Some(mode) => std::fs::set_permissions(&tmp, mode)?,
+        None => set_private(&tmp)?,
+    }
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
