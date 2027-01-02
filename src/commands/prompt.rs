@@ -899,13 +899,14 @@ pub(crate) fn cmd_daemon_status(out: Output) -> Result<()> {
     })?;
     let guard: Vec<(String, String, String, String, String)> = oc::quota::guard::read_log(5);
     let arbiter = oc::quota::arbiter::enforce::read_log(5);
-    let arbiter_enabled = oc::config::Config::load()
-        .map(|c| c.arbiter.enabled)
-        .unwrap_or(false);
+    let config = oc::config::Config::load();
+    let config_error = config.as_ref().err().map(|e| one_line(&e.to_string()));
+    let arbiter_enabled = config.as_ref().map(|c| c.arbiter.enabled).unwrap_or(false);
 
     out.emit(
         &serde_json::json!({
             "daemon_running": running,
+            "config_error": config_error.as_deref(),
             "data_dir": dir.display().to_string(),
             "jobs": counts,
             "next_due": next.as_ref().map(|(id, due, text)| serde_json::json!({
@@ -939,6 +940,10 @@ pub(crate) fn cmd_daemon_status(out: Output) -> Result<()> {
                     "daemon: not running"
                 }
             );
+            if let Some(e) = &config_error {
+                println!("config: invalid — {e}");
+                println!("  the guard and the arbiter stand down; scheduled prompts are held until it parses");
+            }
             println!("data dir: {}", dir.display());
             let order = ["pending", "delivering", "delivered", "failed"];
             let parts: Vec<String> = order
@@ -998,6 +1003,9 @@ fn tick_once() -> Result<()> {
     // are at stop, for holding scheduled prompts below.
     let report = guard::tick();
     let cfg = Config::load();
+    // An unreadable config holds every due prompt below: the guard has
+    // stood down, so nothing knows which providers are at stop.
+    let config_error = cfg.as_ref().err().map(|e| e.to_string());
     let holds = if cfg
         .as_ref()
         .map(|c| c.quota.guard.hold_scheduled)
@@ -1028,7 +1036,12 @@ fn tick_once() -> Result<()> {
             if !job.due_for_delivery(now) {
                 continue;
             }
-            if let Some(reason) = hold_reason(job, &holds, &report.session_providers) {
+            if let Some(reason) = hold_reason(
+                job,
+                config_error.as_deref(),
+                &holds,
+                &report.session_providers,
+            ) {
                 if job.held_reason.as_deref() != Some(reason.as_str()) {
                     eprintln!("⏸ holding {} ({reason})", job.id);
                 }
@@ -1117,14 +1130,23 @@ fn tick_once() -> Result<()> {
     Ok(())
 }
 
-/// Why this due job must wait: its target provider is at stop. The provider
+/// Why this due job must wait. While the config cannot be read, every job
+/// waits: the guard has stood down, so sending could burn a stopped quota.
+/// Otherwise a job waits when its target provider is at stop. The provider
 /// is the job's explicit `--model` override, else the target session's
 /// current model provider (from the guard's session scan).
 fn hold_reason(
     job: &Job,
+    config_error: Option<&str>,
     stopped: &[(String, String)],
     session_providers: &std::collections::BTreeMap<String, String>,
 ) -> Option<String> {
+    if let Some(e) = config_error {
+        return Some(format!(
+            "the config cannot be read, so nothing is sent until it parses — {}",
+            one_line(e)
+        ));
+    }
     let provider = job
         .model
         .as_ref()
@@ -1134,6 +1156,17 @@ fn hold_reason(
         .iter()
         .find(|(p, _)| *p == provider)
         .map(|(_, label)| format!("{label} quota is exhausted — held until it resets"))
+}
+
+/// An error as one table-friendly line: whitespace collapsed, length capped.
+fn one_line(text: &str) -> String {
+    const CAP: usize = 200;
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= CAP {
+        return flat;
+    }
+    let head: String = flat.chars().take(CAP).collect();
+    format!("{head}…")
 }
 
 /// Deliver one job: optional agent/model switch, then the prompt POST.
@@ -1170,6 +1203,72 @@ fn deliver_new_job(job: &Job, dir: &str) -> anyhow::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pending job with no explicit model, so its provider is whatever the
+    /// guard's session scan says.
+    fn due_job(session: &str) -> Job {
+        Job {
+            id: format!("sch_{session}"),
+            created_ms: 0,
+            due_ms: 0,
+            session_id: session.to_owned(),
+            session_title: None,
+            new_dir: None,
+            text: "ping".to_owned(),
+            agent: None,
+            model: None,
+            state: JobState::Pending,
+            attempts: 0,
+            last_attempt_ms: None,
+            last_error: None,
+            held_ms: None,
+            held_reason: None,
+            done_ms: None,
+        }
+    }
+
+    #[test]
+    fn an_unreadable_config_holds_every_due_job() {
+        let error = "config.toml: TOML parse error at line 7\n  |\n7 | x =\n  | ^";
+        for session in ["ses_a", "ses_b", "ses_unknown"] {
+            let sessions =
+                std::collections::BTreeMap::from([("ses_a".to_owned(), "zaleris".to_owned())]);
+            let reason = hold_reason(&due_job(session), Some(error), &[], &sessions)
+                .expect("held while the config cannot be read");
+            assert!(reason.starts_with("the config cannot be read"), "{reason}");
+            // The multi-line parse error arrives as one line.
+            assert!(reason.ends_with("at line 7 | 7 | x = | ^"), "{reason}");
+            assert!(!reason.contains('\n'), "{reason}");
+        }
+        // A long error is capped to one table cell's worth.
+        let long = "x".repeat(500);
+        let reason = hold_reason(&due_job("ses_a"), Some(&long), &[], &Default::default()).unwrap();
+        assert!(reason.ends_with('…'), "{reason}");
+        assert!(reason.chars().count() < 300, "{}", reason.chars().count());
+    }
+
+    #[test]
+    fn a_readable_config_holds_only_jobs_on_a_stopped_provider() {
+        let stopped = [("zaleris".to_owned(), "Zaleris".to_owned())];
+        let sessions = std::collections::BTreeMap::from([
+            ("ses_a".to_owned(), "zaleris".to_owned()),
+            ("ses_b".to_owned(), "openkodo".to_owned()),
+        ]);
+        let reason = hold_reason(&due_job("ses_a"), None, &stopped, &sessions).unwrap();
+        assert!(
+            reason.starts_with("Zaleris quota is exhausted — held until it resets"),
+            "{reason}"
+        );
+        assert_eq!(
+            hold_reason(&due_job("ses_b"), None, &stopped, &sessions),
+            None
+        );
+        assert_eq!(
+            hold_reason(&due_job("ses_unknown"), None, &stopped, &sessions),
+            None
+        );
+        assert_eq!(hold_reason(&due_job("ses_a"), None, &[], &sessions), None);
+    }
 
     #[test]
     fn first_session_id_reads_the_event_stream() {

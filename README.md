@@ -318,6 +318,12 @@ mdrv-oc config set quota.guard.subagents interrupt    # warn | interrupt | ignor
 mdrv-oc config set quota.guard.hold_scheduled false   # deliver into a dead quota anyway
 ```
 
+If the config file itself cannot be read or does not parse, the daemon keeps
+running but the guard and the arbiter stand down, and **every scheduled
+prompt is held** until it parses again — nothing is sent into a quota it
+cannot see. `mdrv-oc daemon status` names the error, and
+`mdrv-oc session prompt list` shows the jobs as `held`.
+
 ```toml
 # ~/.config/mdrv-oc/config.toml
 [[quota.routes]]

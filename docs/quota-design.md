@@ -528,7 +528,10 @@ Runs on every daemon tick (20 s) when `quota.guard.enabled` (default on);
    stop (its `--model` override, else the target session's current model)
    is held — not claimed, no attempt counted — with `held_ms`/`held_reason`
    on the job, shown as `held: …` in `session prompt list`; the hold is
-   re-announced only when the reason changes.
+   re-announced only when the reason changes. While the config file cannot
+   be read or does not parse, _every_ due job is held with the error as its
+   reason — the guard has stood down, so nothing knows which providers are
+   at stop — and `daemon status` reports it as `config_error`.
 9. Routes (`[[quota.routes]]`, shipped the same day): when a rule's
    `from` provider matches the snapshot at the rule's `at` level
    (`warn` fires from warn_pct up, `stop` only at stop), the running
